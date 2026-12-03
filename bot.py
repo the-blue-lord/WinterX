@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 import discord
 from discord.ext import commands
 
-from core.database import init_db, get_all_monitors
+from core.database import close_db, init_db, get_all_monitors
 from core.vinted_client import VintedClient
 from core.dashboard_views import VintedAccountView, FiltersPanelView, AutocopLaunchView, AutocopPanelView
 from cogs.commands import CommandsCog
@@ -29,16 +29,24 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+class WinterXBot(commands.Bot):
+    async def close(self):
+        try:
+            await close_db()
+        finally:
+            await super().close()
+
+
+bot = WinterXBot(command_prefix="!", intents=intents)
 vinted_client = VintedClient(base_url="https://www.vinted.it")
 
 @bot.event
 async def on_ready():
     logger.info(f"Bot connesso come: {bot.user} (ID: {bot.user.id})")
     
-    # Initialize SQLite database
+    # Initialize MariaDB database
     await init_db()
-    logger.info("Database SQLite inizializzato.")
+    logger.info("Database MariaDB inizializzato.")
 
     # Register cogs
     await bot.add_cog(CommandsCog(bot, vinted_client))
