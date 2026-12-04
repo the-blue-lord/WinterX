@@ -2,6 +2,7 @@ import urllib.parse
 import logging
 import time
 import re
+from decimal import Decimal
 from typing import Dict, Any, List, Optional
 from curl_cffi import requests
 
@@ -232,12 +233,14 @@ class VintedClient:
         }
 
     def matches_filters(self, item_data: Dict[str, Any],
-                        min_price: Optional[float] = None,
-                        max_price: Optional[float] = None,
+                        min_price: Optional[float | Decimal] = None,
+                        max_price: Optional[float | Decimal] = None,
                         whitelisted_words: Optional[str] = None,
                         blacklisted_words: Optional[str] = None) -> bool:
         """Applies user filters to the item."""
-        price = item_data["price"]
+        price = Decimal(str(item_data["price"]))
+        min_price = Decimal(str(min_price)) if min_price is not None else None
+        max_price = Decimal(str(max_price)) if max_price is not None else None
         if min_price is not None and price < min_price:
             return False
         if max_price is not None and price > max_price:

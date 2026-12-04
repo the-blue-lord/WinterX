@@ -6,9 +6,11 @@ from dotenv import load_dotenv
 import discord
 from discord.ext import commands
 
-from core.database import close_db, init_db, get_all_monitors
+from core.database import close_db, init_db
+from core.autocop import validate_autocop_config
+from core.monitor_channels import migrate_monitor_channels
 from core.vinted_client import VintedClient
-from core.dashboard_views import VintedAccountView, FiltersPanelView, AutocopLaunchView, AutocopPanelView
+from core.dashboard_views import VintedAccountView, FiltersPanelView, AutocopLaunchView
 from cogs.commands import CommandsCog
 from cogs.monitor import MonitorCog
 
@@ -49,16 +51,25 @@ async def on_ready():
     logger.info("Database MariaDB inizializzato.")
 
     # Register cogs
-    await bot.add_cog(CommandsCog(bot, vinted_client))
-    await bot.add_cog(MonitorCog(bot, vinted_client))
-    logger.info("Cogs caricati con successo.")
+    if bot.get_cog("CommandsCog") is None:
+        await bot.add_cog(CommandsCog(bot, vinted_client))
+
+    try:
+        await migrate_monitor_channels(bot)
+    except (discord.DiscordException, TypeError, ValueError, RuntimeError):
+        logger.exception(
+            "Monitor channel migration failed; monitor polling will not start. "
+            "Check the configured category and channel permissions."
+        )
+    else:
+        if bot.get_cog("MonitorCog") is None:
+            await bot.add_cog(MonitorCog(bot, vinted_client))
+        logger.info("Monitor channels ready.")
 
     # Register persistent views so buttons work after restart
     bot.add_view(VintedAccountView())
     bot.add_view(FiltersPanelView(vinted_client))
     bot.add_view(AutocopLaunchView())
-    monitors = await get_all_monitors()
-    bot.add_view(AutocopPanelView(monitors))
 
     # Sync slash commands with Discord
     try:
@@ -73,6 +84,12 @@ def main():
     if not DISCORD_TOKEN or DISCORD_TOKEN.strip() == "":
         logger.error("ERRORE: DISCORD_TOKEN non è impostato nel file .env!")
         logger.error("Inserisci il tuo token bot nel file /Users/niccolobarnabei/VintedBot/.env")
+        sys.exit(1)
+
+    try:
+        validate_autocop_config()
+    except ValueError as exc:
+        logger.error("Configurazione Autocop non valida: %s", exc)
         sys.exit(1)
 
     bot.run(DISCORD_TOKEN)

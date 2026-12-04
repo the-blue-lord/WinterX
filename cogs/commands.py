@@ -1,33 +1,65 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-import os
 import logging
 from core.database import (
-    add_monitor, get_all_monitors, delete_monitor, mark_existing_items_as_seen,
-    get_setting, set_setting, set_monitor_autocop
+    delete_monitor,
+    get_all_monitors,
+    get_monitors_by_user,
+    set_monitor_dm_enabled,
 )
+from core.channel_config import get_configured_category, get_configured_text_channel
+from core.monitor_channels import build_monitor_channel_embed
 from core.vinted_client import VintedClient
-from core.dashboard_views import VintedAccountView, FiltersPanelView, AutocopLaunchView, AutocopPanelView
+from core.dashboard_views import (
+    AutocopLaunchView,
+    FiltersPanelView,
+    NewFilterModal,
+    VintedAccountView,
+    build_monitor_list_embed,
+)
 
 logger = logging.getLogger(__name__)
 
+
 class CommandsCog(commands.Cog):
+    dashboard_group = app_commands.Group(
+        name="dashboard",
+        description="Pubblica i pannelli della dashboard",
+    )
+    monitor_group = app_commands.Group(
+        name="monitor",
+        description="Gestisce i monitor Vinted",
+    )
+
     def __init__(self, bot: commands.Bot, vinted_client: VintedClient):
         self.bot = bot
         self.vinted_client = vinted_client
 
     @commands.command(name="test")
     async def prefix_test(self, ctx):
-        await self._run_test(ctx.author, ctx.channel)
+        await self._run_test(ctx.channel)
 
-    @app_commands.command(name="test", description="Invia subito un annuncio di prova nei tuoi DM e nel canale")
+    @app_commands.command(
+        name="test",
+        description="Invia subito un annuncio di prova nel canale",
+    )
     async def slash_test(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        await self._run_test(interaction.user, interaction.channel)
-        await interaction.followup.send("✅ Annuncio di prova inviato nei tuoi Messaggi Privati (DM)!", ephemeral=True)
+        channel = interaction.channel
+        if not isinstance(channel, discord.abc.Messageable):
+            await interaction.followup.send(
+                "❌ Non è disponibile un canale per inviare l'annuncio di prova.",
+                ephemeral=True,
+            )
+            return
+        await self._run_test(channel)
+        await interaction.followup.send(
+            "✅ Annuncio di prova inviato nel canale.",
+            ephemeral=True,
+        )
 
-    async def _run_test(self, user: discord.User, channel: discord.TextChannel):
+    async def _run_test(self, channel: discord.abc.Messageable):
         monitors = await get_all_monitors()
         url = monitors[0]["url"] if monitors else "https://www.vinted.it/catalog?search_text=ralph+lauren&order=newest_first"
         m_name = monitors[0]["name"] if monitors else "Test Ralph Lauren"
@@ -45,78 +77,129 @@ class CommandsCog(commands.Cog):
         if monitor_cog:
             m_data = {
                 "name": m_name,
-                "user_id": user.id,
-                "channel_id": channel.id
             }
             await monitor_cog.send_alert(channel, m_data, formatted)
 
     @commands.command(name="dashboard")
     async def prefix_dashboard(self, ctx):
-        await self._render_dashboard(ctx.guild, ctx.channel)
+        if ctx.guild is None:
+            await ctx.send("❌ Usa questo comando in un server.")
+            return
+        try:
+            await self._render_dashboard(ctx.channel, "main")
+        except discord.HTTPException as exc:
+            logger.exception("Discord rejected a prefix dashboard operation")
+            await ctx.send(f"❌ Discord ha rifiutato la pubblicazione (HTTP {exc.status}).")
+            return
+        await ctx.send("✅ Dashboard pubblicata in questo canale.")
 
-    @app_commands.command(name="dashboard", description="Crea e pubblica la Dashboard interattiva identica a Resell Vault")
+    @dashboard_group.command(name="main", description="Pubblica il pannello principale in questo canale")
     @app_commands.default_permissions(manage_channels=True)
-    async def dashboard(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        ch = await self._render_dashboard(interaction.guild, interaction.channel)
-        await interaction.followup.send(f"✅ Dashboard pubblicata nel canale {ch.mention if ch else ''}!", ephemeral=True)
+    async def dashboard_main(self, interaction: discord.Interaction):
+        await self._publish_dashboard_panel(interaction, "main", "dashboard principale")
 
-    async def _render_dashboard(self, guild: discord.Guild, current_channel):
-        if not guild:
-            return None
-        cat_name = os.getenv("DEFAULT_MONITOR_CATEGORY", "📦 | MONITORS")
-        cat = discord.utils.get(guild.categories, name=cat_name)
-        if not cat:
-            cat = await guild.create_category(cat_name)
+    @dashboard_group.command(name="monitor", description="Pubblica il pannello monitor in questo canale")
+    @app_commands.default_permissions(manage_channels=True)
+    async def dashboard_monitor(self, interaction: discord.Interaction):
+        await self._publish_dashboard_panel(interaction, "monitor", "dashboard monitor")
 
-        dash_channel = discord.utils.get(guild.text_channels, name="v-dashboard-1", category=cat)
-        if not dash_channel:
-            dash_channel = await guild.create_text_channel(
-                name="v-dashboard-1",
-                category=cat,
-                topic="Pannello di controllo Vinted: Account, Filtri e Autocop"
+    @dashboard_group.command(name="autocop", description="Pubblica il pannello Autocop in questo canale")
+    @app_commands.default_permissions(manage_channels=True)
+    async def dashboard_autocop(self, interaction: discord.Interaction):
+        await self._publish_dashboard_panel(interaction, "autocop", "dashboard Autocop")
+
+    async def _publish_dashboard_panel(
+        self,
+        interaction: discord.Interaction,
+        panel: str,
+        label: str,
+    ):
+        channel = interaction.channel
+        if interaction.guild is None or not isinstance(channel, discord.abc.Messageable):
+            await interaction.response.send_message(
+                "❌ Usa questo comando in un canale testuale di un server.",
+                ephemeral=True,
             )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self._render_dashboard(channel, panel)
+        except discord.Forbidden:
+            logger.exception("Bot lacks permissions to publish a dashboard panel")
+            await interaction.edit_original_response(
+                content=(
+                    "❌ Non ho i permessi per pubblicare il pannello qui. "
+                    "Concedimi **Visualizzare canali**, **Inviare messaggi** "
+                    "e **Incorporare link**."
+                )
+            )
+            return
+        except discord.HTTPException as exc:
+            logger.exception("Discord rejected a dashboard panel")
+            await interaction.edit_original_response(
+                content=f"❌ Discord ha rifiutato la pubblicazione (HTTP {exc.status})."
+            )
+            return
+
+        await interaction.edit_original_response(
+            content=f"✅ {label.capitalize()} pubblicata in {channel.mention}."
+        )
+
+    async def _render_dashboard(
+        self,
+        channel: discord.abc.Messageable,
+        panel: str,
+    ):
 
         # 1. Panel 1: Vinted Accounts
         embed1 = discord.Embed(
             title="👤 V. 1 Monitor - Account Vinted",
             description=(
-                "Collega il tuo account Vinted per acquistare in 1-click ed eseguire l'Autocop.\n\n"
-                "• **Stato Account**: 🟢 Connesso (Token attivo)\n"
-                "• **Autocop Delivery**: Indirizzo predefinito impostato su Vinted\n"
-                "• **Sicurezza**: Protezione Dry-Run configurabile"
+                "Il token Vinted serve per i tentativi di checkout Autocop. "
+                "Il pannello non verifica la sessione o i dati di consegna e non invia pagamenti.\n\n"
+                "• **Token**: configurabile dagli amministratori Autocop\n"
+                "• **Checkout**: tentativo non garantito; verifica manualmente su Vinted\n"
+                "• **Pagamento**: sempre manuale"
             ),
             color=0x3498db
         )
-        await dash_channel.send(embed=embed1, view=VintedAccountView())
 
         # 2. Panel 2: Filters
         embed2 = discord.Embed(
             title="📋 V. 1 Monitor - Filtri",
             description=(
-                "Crea i tuoi filtri e ricevi i nuovi annunci corrispondenti **direttamente nei tuoi Messaggi Privati (DM)**.\n\n"
+                "Crea i tuoi filtri e ricevi i nuovi annunci corrispondenti nei canali dedicati. "
+                "Le notifiche DM sono opzionali e si gestiscono con `/monitor dm`.\n\n"
                 "• **Nuovo Filtro**: Incolla il link di ricerca Vinted e imposta prezzo e parole chiave.\n"
-                "• **I Miei Filtri**: Visualizza o modifica i filtri salvati.\n\n"
-                "*Assicurati di permettere i messaggi privati da questo server.*"
+                "• **I Miei Filtri**: Visualizza o modifica i filtri salvati."
             ),
             color=0x2ecc71
         )
-        await dash_channel.send(embed=embed2, view=FiltersPanelView(self.vinted_client))
 
         # 3. Panel 3: Autocop matching Resell Vault
         embed3 = discord.Embed(
             title="V. 1 Monitor - Autocop",
             description=(
-                "Autocop automatically buys the listings that match your filters.\n\n"
-                "• **Configure**: turn Autocop on or off, and choose the filters it acts on.\n\n"
-                "It uses your Vinted accounts and delivery from the One-click buy panel."
+                "Autocop può tentare di aprire il checkout per gli annunci corrispondenti ai filtri abilitati. "
+                "Non conferma prenotazioni e non invia pagamenti.\n\n"
+                "• **Configura**: scegli i filtri e abilita o disabilita Autocop.\n"
+                "• **Pagamento**: verifica il checkout e paga manualmente su Vinted.\n"
+                "• **Sicurezza**: il tentativo live richiede tutte le protezioni e i limiti configurati."
             ),
             color=0x2b2d31
         )
-        await dash_channel.send(embed=embed3, view=AutocopLaunchView())
-        return dash_channel
+        if panel == "main":
+            await channel.send(embed=embed1, view=VintedAccountView())
+        elif panel == "monitor":
+            await channel.send(embed=embed2, view=FiltersPanelView(self.vinted_client))
+        elif panel == "autocop":
+            await channel.send(embed=embed3, view=AutocopLaunchView())
+        else:
+            raise ValueError(f"Unknown dashboard panel: {panel}")
+        return channel
 
-    @app_commands.command(name="setup", description="Configura il server con la categoria dei monitor e il canale comandi")
+    @app_commands.command(name="setup", description="Verifica la categoria monitor e il canale comandi")
     @app_commands.default_permissions(manage_channels=True)
     async def setup_server(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -126,204 +209,379 @@ class CommandsCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        # 1. Create or find commands channel
-        cmd_channel_name = os.getenv("COMMAND_CHANNEL_NAME", "🤖-commands")
-        existing_cmd = discord.utils.get(guild.text_channels, name=cmd_channel_name)
-        if not existing_cmd:
-            existing_cmd = await guild.create_text_channel(
-                name=cmd_channel_name,
-                topic="Canale per impartire comandi al bot Vinted Vault"
-            )
-            # Send intro embed in commands channel
-            embed = discord.Embed(
-                title="🤖 Commands",
-                description="Benvenuto nel centro di controllo di Vinted Vault!\nQuesto canale è dedicato esclusivamente alla gestione dei monitor e delle automazioni.",
-                color=0x2b2d31
-            )
-            embed.add_field(
-                name="📌 Come aggiungere un nuovo monitor con creazione automatica del canale:",
-                value="Usa il comando `/add_link` indicando:\n"
-                      "• **url**: Il link della tua ricerca su Vinted (con i filtri impostati)\n"
-                      "• **name**: Il nome del canale dedicato (es. `ralph-lauren`)\n"
-                      "• Opzioni extra: `min_price`, `max_price`, `whitelisted_words`, `blacklisted_words`",
-                inline=False
-            )
-            await existing_cmd.send(embed=embed)
+        configured_channels = {}
+        configuration_errors = []
+        for setting, label in (
+            ("MONITOR_PARENT_CHANNEL_ID", "categoria dei monitor"),
+            ("COMMAND_CHANNEL_ID", "canale comandi"),
+        ):
+            try:
+                if setting == "MONITOR_PARENT_CHANNEL_ID":
+                    configured_channels[setting] = await get_configured_category(
+                        guild, setting, label
+                    )
+                else:
+                    configured_channels[setting] = await get_configured_text_channel(
+                        guild, setting, label
+                    )
+            except (ValueError, RuntimeError) as exc:
+                configuration_errors.append(str(exc))
+            except discord.Forbidden:
+                logger.exception("Bot cannot access a configured channel")
+                await interaction.followup.send(
+                    "❌ Non posso accedere a un canale configurato. Concedimi "
+                    "**Visualizzare canali** e verifica i permessi del bot.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException as exc:
+                logger.exception("Discord rejected a configured-channel lookup")
+                await interaction.followup.send(
+                    f"❌ Discord ha rifiutato la verifica dei canali (HTTP {exc.status}).",
+                    ephemeral=True,
+                )
+                return
 
-        # 2. Create default category for monitors if not present
-        cat_name = os.getenv("DEFAULT_MONITOR_CATEGORY", "📦 | MONITORS")
-        category = discord.utils.get(guild.categories, name=cat_name)
-        if not category:
-            category = await guild.create_category(cat_name)
+        if configuration_errors:
+            await interaction.followup.send(
+                "⚠️ Configurazione canali incompleta:\n"
+                + "\n".join(f"• {error}" for error in configuration_errors)
+                + "\nCrea manualmente la categoria o i canali mancanti, inserisci i loro ID in "
+                "`.env` e ripeti `/setup`.",
+                ephemeral=True,
+            )
+            return
 
         await interaction.followup.send(
-            f"✅ Configurazione completata!\n"
-            f"• Canale comandi: {existing_cmd.mention}\n"
-            f"• Categoria monitor: **{category.name}**",
+            "✅ Configurazione verificata. Il bot crea i canali monitor nella categoria configurata.\n"
+            f"• Categoria monitor: {configured_channels['MONITOR_PARENT_CHANNEL_ID'].mention}\n"
+            f"• Comandi: {configured_channels['COMMAND_CHANNEL_ID'].mention}",
             ephemeral=True
         )
 
-    @app_commands.command(name="add_link", description="Aggiungi una ricerca Vinted e crea in automatico un canale dedicato")
-    @app_commands.describe(
-        url="URL completo della ricerca su Vinted",
-        name="Nome del canale da creare (es. ralph-lauren)",
-        category="Nome della categoria in cui posizionare il canale (opzionale)",
-        min_price="Prezzo minimo in € (opzionale)",
-        max_price="Prezzo massimo in € (opzionale)",
-        whitelisted_words="Parole obbligatorie separate da virgole (es. vintage,originale)",
-        blacklisted_words="Parole da escludere separate da virgole (es. rotto,fake,box)",
-        every="Intervallo di controllo in secondi (default: 30s)"
+    @monitor_group.command(
+        name="add",
+        description="Aggiungi una ricerca Vinted tramite il modulo di creazione",
     )
-    async def add_link(
+    async def monitor_add(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(NewFilterModal(self.vinted_client))
+
+    @monitor_group.command(
+        name="list",
+        description="Elenca tutti i monitor Vinted configurati",
+    )
+    async def monitor_list(self, interaction: discord.Interaction):
+        monitors = await get_monitors_by_user(interaction.user.id)
+        await interaction.response.send_message(
+            embed=build_monitor_list_embed(monitors),
+            ephemeral=True,
+        )
+
+    async def _owned_monitor_channel_choices(
         self,
         interaction: discord.Interaction,
-        url: str,
-        name: str,
-        category: str = None,
-        min_price: float = None,
-        max_price: float = None,
-        whitelisted_words: str = None,
-        blacklisted_words: str = None,
-        every: int = 30
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        if interaction.guild is None:
+            return []
+
+        monitors = await get_monitors_by_user(interaction.user.id)
+        query = current.casefold().strip()
+        choices = []
+        for monitor in monitors:
+            channel_id = int(monitor["channel_id"])
+            monitor_name = monitor["name"]
+            if query and query not in monitor_name.casefold():
+                continue
+            choices.append(
+                app_commands.Choice(
+                    name=monitor_name[:100],
+                    value=str(channel_id),
+                )
+            )
+            if len(choices) == 25:
+                break
+        return choices
+
+    @monitor_group.command(
+        name="remove",
+        description="Rimuovi un monitor selezionandolo per nome",
+    )
+    @app_commands.describe(
+        channel="Nome del monitor da eliminare",
+    )
+    async def monitor_remove(
+        self,
+        interaction: discord.Interaction,
+        channel: str,
     ):
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("Questo comando può essere eseguito solo in un server.", ephemeral=True)
-            return
-
-        if not ("vinted." in url):
-            await interaction.response.send_message("❌ Inserisci un URL valido di Vinted (es. `https://www.vinted.it/catalog?...`)", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=False)
-
-        # Normalize channel name (lowercase, replace spaces with dashes)
-        clean_name = f"👕-{name.lower().replace(' ', '-').replace('_', '-')}"
-        target_cat_name = category or os.getenv("DEFAULT_MONITOR_CATEGORY", "📦 | MONITORS")
-
-        # Find or create category
-        cat = discord.utils.get(guild.categories, name=target_cat_name)
-        if not cat:
-            cat = await guild.create_category(target_cat_name)
-
-        # Check if channel exists or create it
-        target_channel = discord.utils.get(guild.text_channels, name=clean_name, category=cat)
-        if not target_channel:
-            target_channel = await guild.create_text_channel(
-                name=clean_name,
-                category=cat,
-                topic=f"Monitor Vinted: {name} | Intervallo: {every}s"
+        if guild is None:
+            await interaction.response.send_message(
+                "Questo comando può essere eseguito solo in un server.",
+                ephemeral=True,
             )
+            return
 
-        # Parse query params from URL
-        parsed_params = self.vinted_client.parse_vinted_url(url)
-
-        # Fetch initial items so we don't spam history on first run
-        initial_items = self.vinted_client.search_items(parsed_params)
-        initial_ids = [it.get("id") for it in initial_items if it.get("id")]
-
-        # Register monitor in SQLite database
-        monitor_id = await add_monitor(
-            name=name,
-            url=url,
-            channel_id=target_channel.id,
-            user_id=interaction.user.id,
-            category_name=target_cat_name,
-            min_price=min_price,
-            max_price=max_price,
-            whitelisted_words=whitelisted_words,
-            blacklisted_words=blacklisted_words,
-            check_interval=every
-        )
-
-        if initial_ids:
-            await mark_existing_items_as_seen(initial_ids, monitor_id=monitor_id)
-
-        # Invia messaggio di test nei DM dell'utente per aprire la chat privata
         try:
-            dm_channel = await interaction.user.create_dm()
-            await dm_channel.send(
-                f"🔔 **Monitor Collegato ai tuoi Messaggi Privati!**\n"
-                f"Hai attivato il monitor **`{name}`**.\n"
-                f"Tutti i nuovi annunci conformi ai tuoi filtri ti verranno recapitati direttamente qui in privato con foto e pulsanti d'azione!"
+            channel_id = int(channel)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un canale tra le opzioni dei tuoi monitor.",
+                ephemeral=True,
             )
-        except Exception as e:
-            logger.warning(f"Impossibile inviare DM a {interaction.user}: {e}")
-
-        # Confirmation embed in command channel
-        embed = discord.Embed(
-            title="✅ Monitor Vinted Attivato con Notifiche Private!",
-            description=f"Il monitor **{name}** è attivo e ti invierà gli annunci direttamente nei **Messaggi Privati (DM)**.",
-            color=0x2ecc71
-        )
-        embed.add_field(name="Destinazione Notifiche", value=f"📩 Chat Privata con te ({interaction.user.mention})", inline=False)
-        embed.add_field(name="Canale Archivio Server", value=target_channel.mention, inline=True)
-        embed.add_field(name="Intervallo Check", value=f"{every}s", inline=True)
-        if min_price or max_price:
-            price_str = f"Min: {min_price or 0}€ | Max: {max_price or '∞'}€"
-            embed.add_field(name="Filtri Prezzo", value=price_str, inline=False)
-        if whitelisted_words:
-            embed.add_field(name="Parole Incluse", value=f"`{whitelisted_words}`", inline=True)
-        if blacklisted_words:
-            embed.add_field(name="Parole Escluse", value=f"`{blacklisted_words}`", inline=True)
-        embed.add_field(name="Annunci Storici Indicizzati", value=f"{len(initial_ids)} annunci registrati come già visti.", inline=False)
-
-        await interaction.followup.send(embed=embed)
-
-        # Send greeting in the new channel
-        greet_embed = discord.Embed(
-            title=f"👕 Feed Monitor: {name}",
-            description=f"I nuovi annunci pubblicati su Vinted che rispettano i filtri compariranno qui in tempo reale con i pulsanti di azione rapida (`View`, `Autobuy`, `Send Offer`, `Favourite`).",
-            color=0x3498db
-        )
-        await target_channel.send(embed=greet_embed)
-
-    @app_commands.command(name="list_monitors", description="Elenca tutti i monitor Vinted configurati")
-    async def list_monitors(self, interaction: discord.Interaction):
-        monitors = await get_all_monitors()
-        if not monitors:
-            await interaction.response.send_message("Nessun monitor attivo al momento. Usa `/add_link` per crearne uno!", ephemeral=True)
             return
 
-        embed = discord.Embed(
-            title="📋 Monitor Vinted Attivi",
-            color=0x3498db
+        monitors = await get_monitors_by_user(interaction.user.id)
+        target = next(
+            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
+            None,
         )
-        for m in monitors:
-            chan_mention = f"<#{m['channel_id']}>"
-            state = "🟢 Attivo" if m["is_active"] else "🔴 In Pausa"
-            f_info = []
-            if m["min_price"]: f_info.append(f"Min: {m['min_price']}€")
-            if m["max_price"]: f_info.append(f"Max: {m['max_price']}€")
-            if m["whitelisted_words"]: f_info.append(f"Includi: {m['whitelisted_words']}")
-            if m["blacklisted_words"]: f_info.append(f"Escludi: {m['blacklisted_words']}")
-            f_str = " | ".join(f_info) if f_info else "Nessun filtro"
-
-            embed.add_field(
-                name=f"• {m['name']} ({state})",
-                value=f"Canale: {chan_mention} | Check: {m['check_interval']}s\nFiltri: {f_str}",
-                inline=False
-            )
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @app_commands.command(name="remove_link", description="Rimuovi un monitor e opzionalmente il suo canale")
-    @app_commands.describe(
-        name="Nome del monitor da eliminare",
-        delete_channel="Se impostato su True, elimina anche il canale Discord"
-    )
-    async def remove_link(self, interaction: discord.Interaction, name: str, delete_channel: bool = False):
-        monitors = await get_all_monitors()
-        target = next((m for m in monitors if m["name"].lower() == name.lower()), None)
         if not target:
-            await interaction.response.send_message(f"❌ Monitor '{name}' non trovato.", ephemeral=True)
+            await interaction.response.send_message(
+                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                ephemeral=True,
+            )
             return
 
-        await delete_monitor(target["name"])
+        channel_to_delete = guild.get_channel(channel_id)
+        if channel_to_delete is None:
+            try:
+                channel_to_delete = await guild.fetch_channel(channel_id)
+            except discord.NotFound:
+                channel_to_delete = None
+            except discord.HTTPException as exc:
+                logger.exception(
+                    "Could not fetch monitor channel %s before removal",
+                    channel_id,
+                )
+                await interaction.response.send_message(
+                    f"Non posso verificare il canale selezionato (HTTP {exc.status}); "
+                    "il monitor non è stato rimosso.",
+                    ephemeral=True,
+                )
+                return
 
-        if delete_channel and interaction.guild:
-            ch = interaction.guild.get_channel(target["channel_id"])
-            if ch:
-                await ch.delete(reason="Eliminazione monitor Vinted")
+        if channel_to_delete is not None and not isinstance(
+            channel_to_delete, discord.TextChannel
+        ):
+            await interaction.response.send_message(
+                "Il canale associato al monitor non è un canale testuale.",
+                ephemeral=True,
+            )
+            return
 
-        await interaction.response.send_message(f"🗑️ Monitor **{name}** rimosso con successo!", ephemeral=True)
+        if channel_to_delete is not None:
+            try:
+                await channel_to_delete.delete(reason="Eliminazione monitor Vinted")
+            except discord.HTTPException as exc:
+                logger.exception("Could not delete monitor channel %s", channel_id)
+                await interaction.response.send_message(
+                    f"Non ho potuto eliminare il canale (HTTP {exc.status}); "
+                    "il monitor non è stato rimosso.",
+                    ephemeral=True,
+                )
+                return
+
+        deleted = await delete_monitor(target["name"])
+        if not deleted:
+            await interaction.response.send_message(
+                "Il canale è stato eliminato, ma il monitor non risulta più nel database.",
+                ephemeral=True,
+            )
+            return
+
+        message = f"🗑️ Monitor **{target['name']}** rimosso."
+        if channel_to_delete is None:
+            message += " Il canale associato non esisteva più."
+        else:
+            message += " Anche il canale è stato eliminato."
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @monitor_remove.autocomplete("channel")
+    async def monitor_remove_channel_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_monitor_channel_choices(interaction, current)
+
+    @monitor_group.command(
+        name="edit",
+        description="Modifica un monitor selezionandolo per nome",
+    )
+    @app_commands.describe(
+        channel="Nome del monitor da modificare",
+    )
+    async def monitor_edit(
+        self,
+        interaction: discord.Interaction,
+        channel: str,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Questo comando può essere eseguito solo in un server.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            channel_id = int(channel)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un canale tra le opzioni dei tuoi monitor.",
+                ephemeral=True,
+            )
+            return
+
+        monitors = await get_monitors_by_user(interaction.user.id)
+        target = next(
+            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
+            None,
+        )
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_modal(
+            NewFilterModal(self.vinted_client, monitor=target)
+        )
+
+    @monitor_edit.autocomplete("channel")
+    async def monitor_edit_channel_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_monitor_channel_choices(interaction, current)
+
+    @monitor_group.command(
+        name="info",
+        description="Mostra le informazioni di un monitor",
+    )
+    @app_commands.describe(
+        channel="Nome del monitor da consultare",
+    )
+    async def monitor_info(
+        self,
+        interaction: discord.Interaction,
+        channel: str,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Questo comando può essere eseguito solo in un server.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            channel_id = int(channel)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un monitor tra le opzioni disponibili.",
+                ephemeral=True,
+            )
+            return
+
+        monitors = await get_monitors_by_user(interaction.user.id)
+        target = next(
+            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
+            None,
+        )
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            embed=build_monitor_channel_embed(target),
+            ephemeral=True,
+        )
+
+    @monitor_info.autocomplete("channel")
+    async def monitor_info_channel_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_monitor_channel_choices(interaction, current)
+
+    @monitor_group.command(
+        name="dm",
+        description="Attiva o disattiva i DM per un monitor",
+    )
+    @app_commands.describe(
+        channel="Nome del monitor",
+        enabled="Invio delle notifiche DM",
+    )
+    @app_commands.choices(
+        enabled=[
+            app_commands.Choice(name="Sì", value="true"),
+            app_commands.Choice(name="No", value="false"),
+        ],
+    )
+    async def monitor_dm(
+        self,
+        interaction: discord.Interaction,
+        channel: str,
+        enabled: app_commands.Choice[str],
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Questo comando può essere eseguito solo in un server.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            channel_id = int(channel)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un monitor tra le opzioni disponibili.",
+                ephemeral=True,
+            )
+            return
+
+        monitors = await get_monitors_by_user(interaction.user.id)
+        target = next(
+            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
+            None,
+        )
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                ephemeral=True,
+            )
+            return
+
+        dm_enabled = enabled.value == "true"
+        updated = await set_monitor_dm_enabled(
+            target["id"],
+            interaction.user.id,
+            dm_enabled,
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "Il monitor non esiste più o non appartiene al tuo account.",
+                ephemeral=True,
+            )
+            return
+
+        status = "attivate" if dm_enabled else "disattivate"
+        await interaction.response.send_message(
+            f"✅ Notifiche DM {status} per il monitor **{target['name']}**.",
+            ephemeral=True,
+        )
+
+    @monitor_dm.autocomplete("channel")
+    async def monitor_dm_channel_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_monitor_channel_choices(interaction, current)

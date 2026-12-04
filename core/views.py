@@ -1,9 +1,6 @@
 import discord
 from discord import ui
-import os
-import logging
-
-logger = logging.getLogger(__name__)
+from core.database import user_owns_monitor
 
 class OfferModal(ui.Modal, title="Invia una Proposta al Venditore"):
     def __init__(self, item_id: int, item_title: str, item_price: float, currency_sym: str):
@@ -24,27 +21,29 @@ class OfferModal(ui.Modal, title="Invia una Proposta al Venditore"):
 
     async def on_submit(self, interaction: discord.Interaction):
         offer_val = self.price_input.value.strip()
-        dry_run = os.getenv("DRY_RUN", "true").lower() == "true"
-        
-        if dry_run:
-            msg = (
-                f"✉️ **[MODALITÀ SIMULATA / TEST]**\n"
-                f"Proposta di **{offer_val} {self.currency_sym}** preparata per: **{self.item_title}**\n"
-                f"*(Nessun messaggio reale inviato a Vinted)*"
-            )
-        else:
-            msg = f"✉️ Proposta di **{offer_val} {self.currency_sym}** inviata con successo al venditore su Vinted!"
-        
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.response.send_message(
+            f"Proposta di {offer_val} {self.currency_sym} non inviata: "
+            "l'integrazione per inviare offerte a Vinted non è implementata.",
+            ephemeral=True,
+        )
 
 
 class ItemActionsView(ui.View):
-    def __init__(self, item_id: int, item_url: str, item_title: str, item_price: float, currency_sym: str = "€"):
+    def __init__(
+        self,
+        item_id: int,
+        item_url: str,
+        item_title: str,
+        item_price: float,
+        monitor_id: int,
+        currency_sym: str = "€",
+    ):
         super().__init__(timeout=None)
         self.item_id = item_id
         self.item_url = item_url
         self.item_title = item_title
         self.item_price = item_price
+        self.monitor_id = monitor_id
         self.currency_sym = currency_sym
 
         # 1. Pulsante link diretto
@@ -55,24 +54,36 @@ class ItemActionsView(ui.View):
             emoji="🔗"
         ))
 
-    @ui.button(label="Blocca Subito (15m)", style=discord.ButtonStyle.primary, emoji="⚡", custom_id="item_autobuy")
+    @ui.button(label="Avvia checkout", style=discord.ButtonStyle.primary, emoji="⚡", custom_id="item_autobuy")
     async def autobuy_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if not await user_owns_monitor(self.monitor_id, interaction.user.id):
+            await interaction.response.send_message(
+                "Azione bloccata: Autocop è disponibile solo al proprietario del monitor.",
+                ephemeral=True,
+            )
+            return
+
         from core.vinted_actions import VintedActions
         actions = VintedActions()
         await interaction.response.defer(ephemeral=True)
-        success, msg, pay_url = await actions.execute_autolock({
+        result = await actions.attempt_checkout({
             "id": self.item_id,
             "title": self.item_title,
             "price": self.item_price,
-            "url": self.item_url
-        })
+            "url": self.item_url,
+            "currency": "EUR" if self.currency_sym == "€" else None,
+        }, monitor_id=self.monitor_id)
 
-        if success and pay_url:
+        if result.checkout_url:
             view = ui.View()
-            view.add_item(ui.Button(label="🛒 Vai alla Cassa Vinted", style=discord.ButtonStyle.success, url=pay_url))
-            await interaction.followup.send(msg, view=view, ephemeral=True)
+            view.add_item(ui.Button(
+                label="Apri checkout (paga manualmente)",
+                style=discord.ButtonStyle.success,
+                url=result.checkout_url,
+            ))
+            await interaction.followup.send(result.message, view=view, ephemeral=True)
         else:
-            await interaction.followup.send(msg, ephemeral=True)
+            await interaction.followup.send(result.message, ephemeral=True)
 
     @ui.button(label="Fai Offerta", style=discord.ButtonStyle.secondary, emoji="✉️", custom_id="item_send_offer")
     async def offer_btn(self, interaction: discord.Interaction, button: ui.Button):
@@ -83,8 +94,8 @@ class ItemActionsView(ui.View):
     async def fav_btn(self, interaction: discord.Interaction, button: ui.Button):
         from core.vinted_actions import VintedActions
         actions = VintedActions()
-        await actions.favourite_item(self.item_id)
+        _, message = await actions.favourite_item(self.item_id)
         await interaction.response.send_message(
-            f"❤️ Articolo **{self.item_title}** salvato nei tuoi preferiti su Vinted!",
+            message,
             ephemeral=True
         )

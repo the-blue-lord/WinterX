@@ -3,9 +3,9 @@
 ## 1. Overview
 
 WinterX is a Discord bot that monitors Vinted search results, applies price and
-keyword filters, and posts matching listings to Discord and (when configured)
-the monitor owner's direct messages. Its interactive dashboard also exposes
-Vinted account settings and an Autocop control panel.
+keyword filters, and posts matching listings to each monitor's Discord channel
+and optionally the monitor owner's direct messages. Its interactive dashboard
+also exposes Vinted account settings and an Autocop control panel.
 
 The application is written in Python. Discord interactions are implemented with
 `discord.py`; Vinted requests use `curl_cffi`; persistent application data is
@@ -22,11 +22,11 @@ those differences are called out explicitly below.
 | Vinted search monitoring | Queries the Vinted Italy catalogue API using saved search URLs |
 | Per-monitor price filters | Supports optional minimum and maximum prices |
 | Keyword filters | Supports comma-separated include and exclude terms; slash-delimited regular expressions are also accepted |
-| Duplicate suppression | Stores seen listing IDs in MariaDB and avoids notifying on IDs already recorded |
-| Discord notifications | Sends listing embeds to the configured monitor channel and attempts to DM its owner |
-| Monitor management | Slash commands create, list, and remove monitors; a setup command creates standard Discord channels |
+| Duplicate suppression | Stores a per-monitor last-seen listing ID in MariaDB |
+| Discord notifications | Sends listing embeds to each monitor's channel; optional DMs are off by default |
+| Monitor management | Slash commands manage monitors and verify pre-created server channels; the bot does not create text channels or categories |
 | Interactive dashboard | Posts account, filter, and Autocop panels with persistent Discord components |
-| Autocop controls | Stores global and per-monitor enable flags and checks budget/action counters in process memory |
+| Autocop controls | Users can enable it on their own monitors; global safety switches and shared checkout limits are enforced |
 | SQLite-to-MariaDB migration | The existing SQLite data was imported; the SQLite file is retained as a backup |
 
 ## 3. Runtime architecture
@@ -37,14 +37,18 @@ those differences are called out explicitly below.
 2. The bot connects to Discord and runs `on_ready`.
 3. `core.database.init_db()` opens the MariaDB pool and creates the `monitors`,
    `seen_items`, and `settings` tables if they do not exist.
-4. The command and monitor cogs are registered.
-5. Persistent dashboard views are registered, existing monitors are loaded, and
-   the Discord application commands are synchronized.
+4. The command cog is registered, then existing monitors are migrated to
+   dedicated text channels inside the category configured by
+   `MONITOR_PARENT_CHANNEL_ID` in `.env`. The monitor
+   cog starts only when migration succeeds; slash commands remain available if it
+   fails.
+5. Persistent dashboard views are registered and application commands are
+   synchronized.
 6. On shutdown, the bot closes the MariaDB pool.
 
 The command prefix is `!`. Slash commands are the primary interface for
-managing monitors; only `/test` and `/dashboard` also have prefix-command
-versions.
+managing monitors; `/test` and the main dashboard panel also have
+prefix-command versions.
 
 ### Monitoring loop
 
@@ -53,130 +57,167 @@ checks whether each monitor's configured interval has elapsed, and searches
 Vinted for up to 15 newest listings. The default monitor interval is 30 seconds,
 but the interval can be set when a monitor is created.
 
-For each new listing, the bot:
+For each monitor, the bot:
 
-1. Skips the listing if its ID is already in `seen_items`.
+1. Compares result IDs with that monitor's saved last-seen ID and processes
+   only greater IDs.
 2. Formats the listing and applies the monitor's price and keyword filters.
 3. If the listing passes, optionally invokes Autocop when both global and
    monitor-level Autocop are enabled.
 4. Attempts to send a Discord alert.
-5. Records the listing ID as seen.
+5. Saves the listing ID as that monitor's new cursor, including when it does
+   not match the user's filters.
 
-When a monitor is first created, the current result set is marked as seen to
-avoid sending a backlog of old listings as new alerts.
+When the bot starts, it runs a non-notifying search for every monitor, including
+paused monitors, and advances each cursor to at least the greatest current item
+ID. It never lowers an existing cursor; if no IDs are returned, the cursor stays
+unchanged. This avoids replaying listings. Creating a monitor or editing its
+search also uses the greatest current result, and edits cannot lower the saved
+cursor.
 
 ## 4. Discord commands
 
 ### `/setup`
 
-Creates or reuses the configured monitor category and a commands text channel.
-The default category is `📦 | MONITORS`; the default commands channel is
-`🤖-commands`. It requires the Discord **Manage Channels** permission.
+Checks that the monitor category and command text channel listed in `.env`
+exist in the current server. It never creates or modifies them. If an ID is
+missing or cannot be found, create the category or channel yourself, add its
+ID to `.env`, and run `/setup` again.
 
-### `/dashboard` and `!dashboard`
+### Dashboard commands
 
-Creates or reuses a `v-dashboard-1` text channel under the monitor category and
-posts three interactive panels:
+Each `/dashboard` subcommand posts one interactive panel in the channel where
+it is invoked:
 
-- **Account** — account/token controls and delivery information.
-- **Filters** — create and list saved searches.
-- **Autocop** — global and per-monitor Autocop controls.
+- `/dashboard main` and `!dashboard` — account/token controls and delivery information.
+- `/dashboard monitor` — create and list saved searches.
+- `/dashboard autocop` — per-monitor Autocop controls.
 
-The slash version requires **Manage Channels**. Calling the command again posts
-the panels again; it does not edit or remove previously posted panel messages.
+Calling a command again posts another copy of that panel; it does not edit or
+remove previously posted messages. The bot needs **View Channel**, **Send
+Messages**, and **Embed Links** in the current channel. The category in
+`MONITOR_PARENT_CHANNEL_ID` remains only the parent for per-monitor text
+channels; it can differ from the channel where `/dashboard monitor` is run.
 
-### `/add_link`
+### `/monitor add`
 
-Creates a monitor from a Vinted search URL and creates or reuses a dedicated
-Discord channel. Options:
+Opens the same monitor-creation modal as **+ Nuovo Filtro** in
+`/dashboard monitor`. The modal asks for a monitor name, Vinted search URL, minimum and maximum prices,
+and excluded words. On submission, the bot creates
+or reuses a text channel inside the category configured by
+`MONITOR_PARENT_CHANNEL_ID`.
+Existing monitors are migrated to channels at startup, and each monitor's
+channel ID is stored in MariaDB. The bot creates per-monitor text channels, but
+never creates categories.
 
-- `url` — Vinted search URL.
-- `name` — monitor name and basis for the channel name.
-- `category` — optional Discord category name.
-- `min_price`, `max_price` — optional price bounds.
-- `whitelisted_words` — comma-separated terms; at least one must match.
-- `blacklisted_words` — comma-separated terms; any match excludes the listing.
-- `every` — polling interval in seconds; defaults to 30.
-
-The command fetches current results and marks their IDs as already seen. It
-stores the invoking user's ID for DM notifications and posts a confirmation in
-the command channel.
+The command fetches current results and stores the greatest listing ID as the
+monitor's starting cursor. It stores the invoking user's ID for optional DM
+notifications. Editing a monitor never lowers its saved cursor.
+When it creates a new
+channel, it posts a setup embed there and tags the owner with the monitor's
+search URL and filters. Reusing an existing channel does not post another setup
+embed. The user gets an ephemeral embed confirmation with a button linking to the
+channel; no public confirmation is sent in the command channel. Future matching
+listings are sent to the channel; DMs are sent only when enabled for that monitor.
 
 URL validation is currently a simple check for the substring `vinted.`; it is
-not a full hostname or URL validation step.
+not a full hostname or URL validation step. The bot needs access to the
+configured category, **Manage Channels** to create monitor channels, **Send
+Messages**, and **Embed Links**. Set `MONITOR_PARENT_CHANNEL_ID` in `.env` to
+select the category.
 
 The command has no explicit moderator/owner permission check in the current
 code. Discord permissions still determine whether the bot can create the
-requested channels.
+requested monitor channels.
 
-### `/list_monitors`
+### `/monitor list`
 
-Displays the monitors currently stored in the shared database, including their
-channel, interval, and configured price/keyword filters. The current code does
-not restrict this list to the invoking user.
+Displays only the invoking user's monitor names and their associated channel
+names. The **I Miei Filtri** dashboard button uses the same embed and empty
+state.
 
-### `/remove_link`
+### `/monitor remove`
 
-Removes a monitor by name. `delete_channel` is optional and defaults to false;
-when true, the command also attempts to delete the Discord channel. Removing a
-monitor does not remove its rows from `seen_items`.
+Autocomplete shows only the invoking user's monitor names (not their Discord
+channel names). Selecting one removes both the monitor and its associated
+Discord channel. Removing a monitor does not remove its rows from `seen_items`.
 
-This command also has no explicit moderator/owner permission check. Because
-monitor management is shared, members who can invoke it may affect monitors
-created by other members.
+The command only offers and removes monitors owned by the invoking user.
+
+### `/monitor edit`
+
+Autocomplete shows only the invoking user's monitor names (not their Discord
+channel names). Selecting one opens the same modal as `/monitor add`, prefilled
+with the monitor's current name, search URL, price bounds, and excluded words.
+Saving updates that monitor while preserving its Autocop setting, whitelist,
+polling interval, and active/paused state.
+
+### `/monitor info`
+
+Selects one of the invoking user's monitors by its name and displays the same
+configuration embed used in the monitor channel's setup message. The response is
+ephemeral.
+
+### `/monitor dm`
+
+Selects one of the invoking user's monitors and enables or disables its DM
+notifications with the **Sì** or **No** option. DM notifications are off by
+default for new and existing monitors.
 
 ### `/test` and `!test`
 
 Fetches a live result using the newest saved monitor URL (or a built-in Ralph
 Lauren search when there are no monitors) and sends a sample listing through the
-normal alert path to the invoking user and current channel. It is not a
-synthetic test listing and depends on Vinted being reachable.
+normal alert path to the current channel. It is not a synthetic test listing
+and depends on Vinted being reachable.
 
 ## 5. Interactive dashboard details
 
 ### Account panel
 
 - **I Miei Account** displays whether a `VINTED_TOKEN` value is present, the
-  `DRY_RUN` display mode, and a displayed budget.
+  manual-payment reminder, and the shared daily attempt limits.
 - **+ Collega Account** opens a modal that places the submitted token in the
   process environment and attempts to update `VINTED_TOKEN` in `.env`.
-- **Spedizione** explains that the default delivery method/address is managed
-  in the Vinted account.
+- **Spedizione** reminds users to verify delivery details manually in the
+  Vinted checkout.
 - **Guida** displays account instructions.
 
-The account status text includes fixed account and delivery descriptions; it
-does not validate the token with Vinted or verify the displayed account.
-The token modal has no owner check and writes the submitted token to the bot's
-shared process environment; users who can access that dashboard control can
-change the bot-wide Vinted token.
+The account status does not validate the token with Vinted. The token modal is
+restricted to IDs in `AUTOCOP_ADMIN_IDS`; the configured Vinted token is
+shared by all users and their monitors.
 
 ### Filters panel
 
-- **+ Nuovo Filtro** opens a modal for monitor name, search URL, maximum price,
-  and blacklisted words. It fetches current results and marks them as seen.
-- **I Miei Filtri** lists saved monitors and their Autocop flags.
+- **+ Nuovo Filtro** opens a modal for monitor name, search URL, minimum and
+  maximum price, and blacklisted words. It fetches current results and stores
+  the greatest listing ID as the monitor's starting cursor.
+- **I Miei Filtri** displays the same owner-scoped monitor-list embed as
+  `/monitor list`.
 - **Guida** displays instructions.
 
-The modal does not currently expose minimum price or whitelist controls and
-sets its polling interval to 20 seconds. The `/add_link` command has the
-broader set of creation options.
+The modal does not expose whitelist controls and sets its polling interval to
+20 seconds. `/monitor add` opens it empty; `/monitor edit` opens it with the
+selected monitor's current values prefilled.
 
 ### Autocop panel
 
-- **Configura Autocop** opens a panel with a monitor selector and global
-  controls.
-- **Abilita Autocop / Disabilita Autocop** set the shared `autocop_global`
-  setting.
-- **Seleziona Tutti / Deseleziona Tutti** set the per-monitor Autocop flag for
-  all stored monitors.
+- **Configura Autocop** opens a panel containing only the current user's
+  monitors.
+- The selector and **Seleziona Tutti / Deseleziona Tutti** affect only that
+  user's monitors. Database updates also constrain the owner ID, so a crafted
+  component interaction cannot change another user's settings.
 - The selector displays at most 25 monitors, following Discord's select-menu
-  limit.
+  limit; the all/none buttons apply to all of the current user's monitors.
 
-Autocop requires both the global setting and a monitor's `autocop_enabled`
-flag. These settings are shared across the bot's database, not scoped to a
-Discord server or individual user. The interactive controls do not check
-whether the person using them owns the selected monitor or has a moderator
-role.
+The user's `autocop_enabled` monitor flag controls their preference.
+Selecting a monitor is an explicit opt-in to live checkout attempts for that
+monitor; there is no separate `AUTOCOP_ENABLED` or `DRY_RUN` switch. Leave a
+monitor disabled to prevent its checkout attempts. `AUTOCOP_ADMIN_IDS` is only
+needed to change the shared Vinted token in the dashboard, not to enable
+Autocop on one's own monitors. On upgrade, a one-time migration resets the old
+Autocop flags so previously selected monitors do not unexpectedly begin live
+attempts; each owner must opt in again.
 
 ## 6. Listing data and filtering
 
@@ -205,8 +246,9 @@ exception during monitoring.
 
 Alerts include the listing title, price, URL, brand, seller, size, condition,
 seller rating, and up to four photos. The embed also includes a Discord relative
-timestamp generated at send time. An alert is sent to the monitor's configured
-channel and the monitor owner's DM when that DM can be resolved.
+timestamp generated at send time. An alert is always sent to the monitor's
+configured channel. It is also sent to the monitor owner's DM only when DM
+notifications are enabled for that monitor.
 
 ## 7. Vinted integration and action behavior
 
@@ -222,23 +264,41 @@ Network errors and non-success responses are logged; catalogue failures return
 an empty result list. Consequently, a failed request can look like a search
 with no matching listings to the monitor loop.
 
-### Autocop implementation limits
+### Autocop checkout behavior and safeguards
 
-The source can issue a GET request to a Vinted checkout URL when live Autocop is
-enabled and `DRY_RUN` is false. It does not inspect the response status before
-reporting success, and an exception also returns a success-shaped result and
-checkout URL. The code therefore does **not** verify that Vinted reserved an
-item or completed a purchase. Dashboard copy about a guaranteed lock or a
-specific reservation duration is not verified by the implementation.
+The monitor's Autocop action is a checkout **attempt**, not a purchase. In live
+mode, the bot issues a GET request to a Vinted checkout URL and reports the HTTP
+status. Even a successful HTTP response does not prove that Vinted reserved the
+item or completed a purchase; the user must verify the result and complete any
+payment manually. The bot does not submit payment.
 
-Budget and action limits are `MAX_DAILY_BUDGET` (default `500.0`) and
-`MAX_DAILY_ACTIONS` (default `20`). The counters are in memory, are not reset at
-midnight, and reset when the bot process restarts. The account panel displays a
-different fallback budget (`100.0`) when `MAX_DAILY_BUDGET` is unset.
+Each user can enable or disable Autocop for their own monitors. The database
+checks the monitor owner when saving those preferences. Live attempts require:
 
-The monitoring path defaults `DRY_RUN` to `true`. The separate
-`ItemActionsView` calls the action method without passing `dry_run`, whose
-default is `false`; that view is currently not attached to listing alerts.
+1. The monitor's `autocop_enabled` flag is enabled.
+2. The shared `VINTED_TOKEN` is present, the listing has a valid positive price
+   and ID, and its currency is EUR.
+3. The daily checkout-attempt limits have not been reached.
+
+An enabled monitor sends live checkout attempts; there is no dry-run mode.
+Invalid limit configuration causes startup validation to fail. The Vinted token
+and daily caps are shared across users; `AUTOCOP_ADMIN_IDS` restricts who can
+replace the token in the dashboard, but is not required for users to toggle
+their own monitors.
+
+The default caps are `MAX_DAILY_BUDGET=100.00` and
+`MAX_DAILY_ACTIONS=5`. MariaDB stores the sum of attempted listing prices and
+attempt count by UTC date; attempts are reserved transactionally before the
+network call and remain counted if the request fails. A listing ID can be
+attempted only once, including across bot restarts. These are conservative
+limits on checkout attempts, not a record of actual spending.
+
+The alert reports blocked, failed, or HTTP-response status explicitly.
+Only a 2xx/3xx response produces a manual checkout link, and its label states
+that payment must be completed manually. The existing offer and favourite
+features do not call Vinted; the misleading offer button was removed from
+monitor alerts, and the unused item-action view checks monitor ownership and
+uses the same safety gates.
 
 ### Offers, favourites, and alert buttons
 
@@ -258,15 +318,21 @@ The bot connects to MariaDB using the `MARIADB_*` variables in `.env`. The pool
 allows up to 10 connections. Tables are created at startup:
 
 - `monitors` — search URL, channel and owner IDs, interval, filters, and
-  Autocop flags.
-- `seen_items` — listing ID, associated monitor ID, title, price, and timestamp.
-- `settings` — key/value settings, including the global Autocop flag.
+  Autocop flags, including each monitor's `last_seen_item_id` cursor.
+- `seen_items` — historical listing ID, associated monitor ID, title, price,
+  and timestamp. Existing rows are used to initialize cursors during migration;
+  active monitoring no longer uses this table for deduplication.
+- `settings` — key/value settings, including the one-time per-user Autocop
+  opt-in migration marker. The old `autocop_global` value no longer gates
+  attempts.
+- `autocop_daily_usage` — attempted listing value and count per UTC date.
+- `autocop_attempts` — one persistent checkout-attempt record per listing ID.
 
-`seen_items.item_id` is the primary key, so listing deduplication is global
-across monitors. If one monitor sees a listing first, another monitor will skip
-that listing even if its own search/filter matches. Seen rows are not
-automatically deleted and continue to accumulate. Monitor deletion does not
-cascade to seen rows because the schema defines no foreign-key cleanup.
+Each monitor advances its own cursor independently, so the same listing may be
+sent by more than one monitor if it matches each monitor's search and filters.
+The cursor advances only to the greatest numeric ID seen; IDs equal to or below
+the cursor are ignored. Each search examines only the newest 15 API listings.
+Legacy `seen_items` rows are not automatically deleted.
 
 The legacy SQLite file at `data/vinted_bot.sqlite` is retained as a backup; the
 running application uses MariaDB. The SQLite-to-MariaDB import completed with
@@ -286,11 +352,11 @@ Do not commit it or share its secret values.
 | `MARIADB_HOST` | No | Defaults to `127.0.0.1` |
 | `MARIADB_PORT` | No | Defaults to `3306` |
 | `VINTED_TOKEN` | No | Token used by Vinted action requests |
-| `DRY_RUN` | No | Defaults to `true` in the monitor Autocop path |
-| `MAX_DAILY_BUDGET` | No | Action-side default `500.0` |
-| `MAX_DAILY_ACTIONS` | No | Defaults to `20` |
-| `DEFAULT_MONITOR_CATEGORY` | No | Defaults to `📦 | MONITORS` |
-| `COMMAND_CHANNEL_NAME` | No | Defaults to `🤖-commands` |
+| `AUTOCOP_ADMIN_IDS` | Optional | Comma-separated Discord user IDs authorized to change the shared Vinted token through the dashboard; not needed to use Autocop |
+| `MAX_DAILY_BUDGET` | No | Defaults to `100.00` EUR of attempted listing value per UTC day |
+| `MAX_DAILY_ACTIONS` | No | Defaults to 5 checkout attempts per UTC day |
+| `MONITOR_PARENT_CHANNEL_ID` | No | Existing monitor category ID; defaults to `0` (unconfigured) |
+| `COMMAND_CHANNEL_ID` | No | Existing command channel ID; defaults to `0` (unconfigured) |
 
 Install dependencies with `python -m pip install -r requirements.txt`, then
 start with `python bot.py`. `AVVIA.command` is a macOS/Linux-style launcher
@@ -300,6 +366,13 @@ For prefix commands, the Discord application must have the Message Content
 intent enabled in the Developer Portal as well as requested by the bot. Slash
 commands are synchronized globally at startup.
 
+Create the monitor category and command text channel manually in Discord before
+configuring the bot. Copy their IDs (enable Developer Mode in Discord if needed)
+into the corresponding `.env` variables. The dashboard commands publish in
+their invocation channel, so no dashboard channel ID is needed. The bot
+verifies configured IDs, creates per-monitor text channels inside the configured
+category, and does not create categories.
+
 ## 10. Operational considerations and limitations
 
 - Vinted HTTP calls use synchronous requests from async Discord handlers and
@@ -308,8 +381,9 @@ commands are synchronized globally at startup.
   appear between checks, older items may not be observed.
 - A single exception while processing monitors is caught around the whole loop
   iteration; remaining monitors may wait until the next iteration.
-- Alert delivery errors are caught inside `send_alert()`. The monitor then marks
-  the item seen even if both DM and channel delivery failed, so it may not retry.
+- Alert delivery errors are caught inside `send_alert()`. The monitor then
+  advances its cursor even if channel delivery or an enabled DM failed, so it
+  may not retry.
 - The monitor's last-check timestamps and Autocop limits are process-local.
   Running multiple bot instances is not coordinated and may cause duplicate
   work.
@@ -327,6 +401,8 @@ commands are synchronized globally at startup.
 | `cogs/commands.py` | Prefix/slash commands, server setup, monitor creation/removal/listing |
 | `cogs/monitor.py` | Periodic checks, filtering orchestration, alert delivery, Autocop trigger |
 | `core/dashboard_views.py` | Account, filter, and Autocop dashboard components |
+| `core/monitor_channels.py` | Creates, resolves, and migrates per-monitor text channels |
+| `core/autocop.py` | Strict Autocop configuration, admin allow-list, limits, and result model |
 | `core/vinted_client.py` | Search URL parsing, Vinted catalogue requests, formatting and filters |
 | `core/vinted_actions.py` | Checkout request and currently stubbed offer/favourite-related actions |
 | `core/views.py` | Item action view and offer modal; not currently attached to monitor alerts |
