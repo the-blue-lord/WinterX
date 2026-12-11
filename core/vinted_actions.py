@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 from decimal import Decimal, InvalidOperation
 from typing import Dict, Tuple
 
@@ -8,11 +7,13 @@ from curl_cffi import requests
 
 from core.autocop import (
     AutocopResult,
+    decrypt_vinted_token,
     get_autocop_limits,
 )
 from core.database import (
     finish_autocop_attempt,
-    monitor_autocop_allowed,
+    get_user_autocop_token,
+    link_autocop_allowed,
     reserve_autocop_attempt,
 )
 
@@ -20,13 +21,11 @@ logger = logging.getLogger(__name__)
 
 
 class VintedActions:
-    def __init__(self, token: str = None, base_url: str = "https://www.vinted.it"):
-        self.token = token or os.getenv("VINTED_TOKEN")
+    def __init__(self, base_url: str = "https://www.vinted.it"):
         self.base_url = base_url.rstrip("/")
-        self.session = requests.Session(impersonate="chrome131")
+        self.session_factory = requests.Session
 
-    def _get_headers(self) -> Dict[str, str]:
-        token = self.token or os.getenv("VINTED_TOKEN")
+    def _get_headers(self, token: str) -> Dict[str, str]:
         headers = {
             "Accept": "application/json, text/plain, */*",
             "User-Agent": (
@@ -36,27 +35,54 @@ class VintedActions:
             ),
             "Referer": f"{self.base_url}/",
         }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-            headers["Cookie"] = f"access_token_web={token}"
+        headers["Authorization"] = f"Bearer {token}"
+        headers["Cookie"] = f"access_token_web={token}"
         return headers
+
+    def _send_checkout_request(self, checkout_url: str, token: str):
+        session = self.session_factory(impersonate="chrome131")
+        try:
+            return session.get(
+                checkout_url,
+                headers=self._get_headers(token),
+                timeout=8,
+            )
+        finally:
+            session.close()
 
     async def attempt_checkout(
         self,
         item: Dict[str, object],
-        monitor_id: int,
+        link_id: int,
+        user_id: int | None,
     ) -> AutocopResult:
-        if not await monitor_autocop_allowed(monitor_id):
+        if user_id is None:
+            return AutocopResult(
+                "missing_owner",
+                "Checkout non avviato: il link non è associato a un proprietario.",
+            )
+        if not await link_autocop_allowed(link_id, user_id):
             return AutocopResult(
                 "disabled",
-                "Checkout non avviato: Autocop non è abilitato per questo monitor.",
+                "Checkout non avviato: link non abilitato o non di tua proprietà.",
             )
 
-        token = self.token or os.getenv("VINTED_TOKEN")
-        if not token:
+        encrypted_token = await get_user_autocop_token(user_id)
+        if not encrypted_token:
             return AutocopResult(
                 "missing_token",
-                "Checkout non avviato: VINTED_TOKEN non è configurato.",
+                "Checkout non avviato: non hai configurato il tuo token Vinted.",
+            )
+        try:
+            token = decrypt_vinted_token(encrypted_token)
+        except ValueError:
+            logger.exception(
+                "Could not decrypt the Vinted token for user %s", user_id
+            )
+            return AutocopResult(
+                "token_error",
+                "Checkout non avviato: impossibile leggere il token Vinted salvato. "
+                "Controlla la chiave di cifratura e configura di nuovo il token.",
             )
 
         if item.get("currency") != "EUR":
@@ -81,8 +107,9 @@ class VintedActions:
                 "Checkout non avviato: ID o prezzo dell'annuncio non valido.",
             )
 
-        max_daily_budget, max_daily_actions = get_autocop_limits()
+        max_daily_budget, max_daily_actions = await get_autocop_limits(user_id)
         reserved, reason = await reserve_autocop_attempt(
+            user_id,
             numeric_item_id,
             price,
             max_daily_budget,
@@ -100,17 +127,20 @@ class VintedActions:
         checkout_url = f"{self.base_url}/checkout?item_id={numeric_item_id}"
         try:
             response = await asyncio.to_thread(
-                self.session.get,
+                self._send_checkout_request,
                 checkout_url,
-                headers=self._get_headers(),
-                timeout=8,
+                token,
             )
         except Exception:
             logger.exception(
                 "Vinted checkout request failed for item %s", numeric_item_id
             )
             try:
-                await finish_autocop_attempt(numeric_item_id, "network_error")
+                await finish_autocop_attempt(
+                    user_id,
+                    numeric_item_id,
+                    "network_error",
+                )
             except Exception:
                 logger.exception(
                     "Could not record checkout failure for item %s",
@@ -143,6 +173,7 @@ class VintedActions:
 
         try:
             await finish_autocop_attempt(
+                user_id,
                 numeric_item_id,
                 recorded_status,
                 http_status,

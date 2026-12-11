@@ -20,14 +20,14 @@ those differences are called out explicitly below.
 | Capability | Current behavior |
 |---|---|
 | Vinted search monitoring | Queries the Vinted Italy catalogue API using saved search URLs |
-| Per-monitor price filters | Supports optional minimum and maximum prices |
+| Per-link price filters | Supports optional minimum and maximum prices |
 | Keyword filters | Supports comma-separated include and exclude terms; slash-delimited regular expressions are also accepted |
-| Duplicate suppression | Stores a per-monitor last-seen listing ID in MariaDB |
-| Discord notifications | Sends listing embeds to each monitor's channel; optional DMs are off by default |
-| Monitor management | Slash commands manage monitors and verify pre-created server channels; the bot does not create text channels or categories |
+| Duplicate suppression | Stores a last-seen listing ID independently for each link in MariaDB |
+| Discord notifications | Sends listing embeds to the parent monitor channel; optional per-link DMs are off by default |
+| Monitor management | `/monitor` creates or removes monitor channels; `/link` manages searches inside them |
 | Interactive dashboard | Posts account, filter, and Autocop panels with persistent Discord components |
-| Autocop controls | Users can enable it on their own monitors; global safety switches and shared checkout limits are enforced |
-| SQLite-to-MariaDB migration | The existing SQLite data was imported; the SQLite file is retained as a backup |
+| Autocop controls | Users enable it on their own links; per-user limits come from the assigned plan |
+| Data migration | The first startup with schema version `monitor_link_structure_v2` clears legacy monitor, link, and seen-item data |
 
 ## 3. Runtime architecture
 
@@ -35,12 +35,12 @@ those differences are called out explicitly below.
 
 1. `bot.py` loads `.env` from the project directory and requires `DISCORD_TOKEN`.
 2. The bot connects to Discord and runs `on_ready`.
-3. `core.database.init_db()` opens the MariaDB pool and creates the `monitors`,
-   `seen_items`, and `settings` tables if they do not exist.
-4. The command cog is registered, then existing monitors are migrated to
-   dedicated text channels inside the category configured by
-   `MONITOR_PARENT_CHANNEL_ID` in `.env`. The monitor
-   cog starts only when migration succeeds; slash commands remain available if it
+3. `core.database.init_db()` opens the MariaDB pool, creates Autocop tables, and
+   applies the one-time monitor/link schema migration. That migration drops old
+   monitor, link, and `seen_items` rows and creates the normalized schema.
+4. The command cog is registered, then monitor channels are reconciled with the
+   category configured by `MONITOR_PARENT_CHANNEL_ID`. The monitor cog starts
+   only when channel migration succeeds; slash commands remain available if it
    fails.
 5. Persistent dashboard views are registered and application commands are
    synchronized.
@@ -52,28 +52,27 @@ prefix-command versions.
 
 ### Monitoring loop
 
-`MonitorCog` runs a loop that wakes every 0.3 seconds. It loads active monitors,
-checks whether each monitor's configured interval has elapsed, and searches
-Vinted for up to 15 newest listings. The default monitor interval is 30 seconds,
-but the interval can be set when a monitor is created.
+`MonitorCog` runs a loop that wakes every 0.3 seconds. It loads active links,
+checks whether each link's configured interval has elapsed, and searches
+Vinted for up to 15 newest listings. Links use a 20-second default interval.
 
 For each monitor, the bot:
 
-1. Compares result IDs with that monitor's saved last-seen ID and processes
+1. Compares result IDs with that link's saved last-seen ID and processes
    only greater IDs.
-2. Formats the listing and applies the monitor's price and keyword filters.
-3. If the listing passes, optionally invokes Autocop when both global and
-   monitor-level Autocop are enabled.
-4. Attempts to send a Discord alert.
-5. Saves the listing ID as that monitor's new cursor, including when it does
+2. Formats the listing and applies the link's price and keyword filters.
+3. If the listing passes, attempts checkout only when Autocop is enabled for
+   that link and the user's safeguards allow it.
+4. Sends the listing alert with Autocop's status in the same message, whether
+   checkout was disabled, blocked, failed, or received an HTTP response.
+5. Saves the listing ID as that link's new cursor, including when it does
    not match the user's filters.
 
-When the bot starts, it runs a non-notifying search for every monitor, including
-paused monitors, and advances each cursor to at least the greatest current item
+When the bot starts, it runs a non-notifying search for every active link and
+advances each cursor to at least the greatest current item
 ID. It never lowers an existing cursor; if no IDs are returned, the cursor stays
-unchanged. This avoids replaying listings. Creating a monitor or editing its
-search also uses the greatest current result, and edits cannot lower the saved
-cursor.
+unchanged. Creating or editing a link also uses the greatest current result,
+and edits cannot lower the saved cursor.
 
 ## 4. Discord commands
 
@@ -84,90 +83,90 @@ exist in the current server. It never creates or modifies them. If an ID is
 missing or cannot be found, create the category or channel yourself, add its
 ID to `.env`, and run `/setup` again.
 
+### `/help`
+
+Shows an interactive, private guide. Choose **monitor** or **link** to see the
+available subcommands, then select a page or use the previous/next/up buttons
+to navigate. To open a page directly, use the optional `command` value, such as
+`/help command:link aggiungi`. The help content is organized under
+`help_pages/` to mirror the slash-command hierarchy.
+
 ### Dashboard commands
 
-Each `/dashboard` subcommand posts one interactive panel in the channel where
-it is invoked:
+Each `/dashboard` panel subcommand posts one interactive panel in the channel
+where it is invoked:
 
 - `/dashboard main` and `!dashboard` — account/token controls and delivery information.
-- `/dashboard monitor` — create and list saved searches.
-- `/dashboard autocop` — per-monitor Autocop controls.
+- `/dashboard monitor` — add monitor channels and links, or list monitors.
+- `/dashboard autocop` — per-link Autocop controls.
+- `/dashboard help` — publishes the same interactive guide as `/help`, publicly.
+
+The public help message is not changed by navigation clicks. Each user gets a
+private help message on their first selection, and subsequent navigation updates
+only that private message.
+
+### `/autocop imposta`
+
+Opens a private modal for your personal Vinted token. If a token is already saved,
+the modal pre-fills it so you can keep or replace it. The token is encrypted in
+MariaDB and associated with your Discord user ID. This is the only Autocop value
+users need to configure; shipping and payment are still checked and completed
+manually on Vinted.
+
+The **Guida** button on the monitor panel also posts that public guide as a
+separate message. Other dashboard controls leave the original panel unchanged
+and respond privately; form submissions likewise return private confirmations.
 
 Calling a command again posts another copy of that panel; it does not edit or
 remove previously posted messages. The bot needs **View Channel**, **Send
 Messages**, and **Embed Links** in the current channel. The category in
-`MONITOR_PARENT_CHANNEL_ID` remains only the parent for per-monitor text
+`MONITOR_PARENT_CHANNEL_ID` remains only the parent for monitor text
 channels; it can differ from the channel where `/dashboard monitor` is run.
 
-### `/monitor add`
+### `/monitor`
 
-Opens the same monitor-creation modal as **+ Nuovo Filtro** in
-`/dashboard monitor`. The modal asks for a monitor name, Vinted search URL, minimum and maximum prices,
-and excluded words. On submission, the bot creates
-or reuses a text channel inside the category configured by
-`MONITOR_PARENT_CHANNEL_ID`.
-Existing monitors are migrated to channels at startup, and each monitor's
-channel ID is stored in MariaDB. The bot creates per-monitor text channels, but
-never creates categories.
+- `/monitor aggiungi` opens a name modal, then creates a dedicated text channel
+  inside the category configured by `MONITOR_PARENT_CHANNEL_ID`. A monitor is
+  initially empty; add searches with `/link aggiungi`.
+- `/monitor rimuovi` offers only the invoking user's monitors in the current
+  server. Removing one deletes its channel and cascades to every associated
+  link. The bot requires **Manage Channels** and access to the configured
+  category. It creates text channels, but does not create the category.
 
-The command fetches current results and stores the greatest listing ID as the
-monitor's starting cursor. It stores the invoking user's ID for optional DM
-notifications. Editing a monitor never lowers its saved cursor.
-When it creates a new
-channel, it posts a setup embed there and tags the owner with the monitor's
-search URL and filters. Reusing an existing channel does not post another setup
-embed. The user gets an ephemeral embed confirmation with a button linking to the
-channel; no public confirmation is sent in the command channel. Future matching
-listings are sent to the channel; DMs are sent only when enabled for that monitor.
+Monitor channels and their link rows are stored in MariaDB. Creation is
+confirmed ephemerally with a link to the new channel; the channel itself gets
+an introductory embed. The dashboard's **Aggiungi monitor** button uses the
+same name modal.
 
-URL validation is currently a simple check for the substring `vinted.`; it is
-not a full hostname or URL validation step. The bot needs access to the
-configured category, **Manage Channels** to create monitor channels, **Send
-Messages**, and **Embed Links**. Set `MONITOR_PARENT_CHANNEL_ID` in `.env` to
-select the category.
+### `/link`
 
-The command has no explicit moderator/owner permission check in the current
-code. Discord permissions still determine whether the bot can create the
-requested monitor channels.
+- `/link aggiungi` first opens a modal to choose one of the user's monitors in
+  the current server. After **Configura link**, the search form asks for a name,
+  Vinted search URL, optional price bounds, and optional excluded words.
+- `/link elenco` lists the user's links, their parent monitors, and destination
+  channels.
+- `/link rimuovi link:<link>` deletes that link only; its monitor/channel stays.
+- `/link modifica link:<link>` reopens the search form with saved values.
+- `/link informazioni link:<link>` displays the saved search and settings.
+- `/link dm link:<link> enabled:<Sì|No>` independently controls optional DMs.
+  DMs are disabled by default; channel notifications are not affected.
+- `/link autocop link:<link> enabled:<Sì|No>` independently controls checkout
+  attempts. Autocop is disabled by default for every new link.
 
-### `/monitor list`
+The link form validates prices and checks that the URL contains `vinted.`; it is
+not full hostname validation. When a link is created or its URL changes, the
+bot stores the greatest current result ID as its starting cursor so old results
+are not replayed.
 
-Displays only the invoking user's monitor names and their associated channel
-names. The **I Miei Filtri** dashboard button uses the same embed and empty
-state.
-
-### `/monitor remove`
-
-Autocomplete shows only the invoking user's monitor names (not their Discord
-channel names). Selecting one removes both the monitor and its associated
-Discord channel. Removing a monitor does not remove its rows from `seen_items`.
-
-The command only offers and removes monitors owned by the invoking user.
-
-### `/monitor edit`
-
-Autocomplete shows only the invoking user's monitor names (not their Discord
-channel names). Selecting one opens the same modal as `/monitor add`, prefilled
-with the monitor's current name, search URL, price bounds, and excluded words.
-Saving updates that monitor while preserving its Autocop setting, whitelist,
-polling interval, and active/paused state.
-
-### `/monitor info`
-
-Selects one of the invoking user's monitors by its name and displays the same
-configuration embed used in the monitor channel's setup message. The response is
-ephemeral.
-
-### `/monitor dm`
-
-Selects one of the invoking user's monitors and enables or disables its DM
-notifications with the **Sì** or **No** option. DM notifications are off by
-default for new and existing monitors.
+An alert is still published to the monitor channel if Autocop is disabled,
+blocked, or fails. The embed reports the attempt outcome and includes a manual
+checkout button when available. A successful HTTP response does not guarantee
+reservation or purchase; verify on Vinted and pay manually.
 
 ### `/test` and `!test`
 
-Fetches a live result using the newest saved monitor URL (or a built-in Ralph
-Lauren search when there are no monitors) and sends a sample listing through the
+Fetches a live result using the first saved link URL (or a built-in Ralph
+Lauren search when there are no links) and sends a sample listing through the
 normal alert path to the current channel. It is not a synthetic test listing
 and depends on Vinted being reachable.
 
@@ -175,49 +174,40 @@ and depends on Vinted being reachable.
 
 ### Account panel
 
-- **I Miei Account** displays whether a `VINTED_TOKEN` value is present, the
-  manual-payment reminder, and the shared daily attempt limits.
-- **+ Collega Account** opens a modal that places the submitted token in the
-  process environment and attempts to update `VINTED_TOKEN` in `.env`.
+- **I Miei Account** shows whether your personal token is configured, your
+  current Autocop plan, and its per-user daily limits.
+- **+ Collega Account** and `/autocop imposta` open the private token modal;
+  saved tokens are prefilled and stored encrypted in MariaDB under your Discord
+  user ID.
 - **Spedizione** reminds users to verify delivery details manually in the
   Vinted checkout.
 - **Guida** displays account instructions.
 
-The account status does not validate the token with Vinted. The token modal is
-restricted to IDs in `AUTOCOP_ADMIN_IDS`; the configured Vinted token is
-shared by all users and their monitors.
+The account status does not validate the token with Vinted. Each user manages
+only their own token. `AUTOCOP_ENCRYPTION_KEY` must be set in `.env`; keep it
+secret and back it up securely because tokens cannot be decrypted without it.
 
-### Filters panel
+### Monitor panel
 
-- **+ Nuovo Filtro** opens a modal for monitor name, search URL, minimum and
-  maximum price, and blacklisted words. It fetches current results and stores
-  the greatest listing ID as the monitor's starting cursor.
-- **I Miei Filtri** displays the same owner-scoped monitor-list embed as
-  `/monitor list`.
+- **Aggiungi monitor** opens the monitor-name modal.
+- **Aggiungi link** asks which monitor should contain the link, then opens the
+  search form.
+- **I miei monitor** lists the user's monitor channels and link counts.
 - **Guida** displays instructions.
-
-The modal does not expose whitelist controls and sets its polling interval to
-20 seconds. `/monitor add` opens it empty; `/monitor edit` opens it with the
-selected monitor's current values prefilled.
 
 ### Autocop panel
 
-- **Configura Autocop** opens a panel containing only the current user's
-  monitors.
+- **Configura Autocop** opens a panel containing only the current user's links.
 - The selector and **Seleziona Tutti / Deseleziona Tutti** affect only that
-  user's monitors. Database updates also constrain the owner ID, so a crafted
+  user's links. Database updates also constrain the owner ID, so a crafted
   component interaction cannot change another user's settings.
-- The selector displays at most 25 monitors, following Discord's select-menu
-  limit; the all/none buttons apply to all of the current user's monitors.
+- The selector displays at most 25 links, following Discord's select-menu
+  limit; the all/none buttons apply to all of the current user's links.
 
-The user's `autocop_enabled` monitor flag controls their preference.
-Selecting a monitor is an explicit opt-in to live checkout attempts for that
-monitor; there is no separate `AUTOCOP_ENABLED` or `DRY_RUN` switch. Leave a
-monitor disabled to prevent its checkout attempts. `AUTOCOP_ADMIN_IDS` is only
-needed to change the shared Vinted token in the dashboard, not to enable
-Autocop on one's own monitors. On upgrade, a one-time migration resets the old
-Autocop flags so previously selected monitors do not unexpectedly begin live
-attempts; each owner must opt in again.
+The link's `autocop_enabled` flag controls its preference. Selecting a link is
+an explicit opt-in to live checkout attempts for that link; there is no separate
+`AUTOCOP_ENABLED` or `DRY_RUN` switch. Leave it disabled to prevent attempts.
+Each user connects their own token through the private account panel.
 
 ## 6. Listing data and filtering
 
@@ -247,8 +237,8 @@ exception during monitoring.
 Alerts include the listing title, price, URL, brand, seller, size, condition,
 seller rating, and up to four photos. The embed also includes a Discord relative
 timestamp generated at send time. An alert is always sent to the monitor's
-configured channel. It is also sent to the monitor owner's DM only when DM
-notifications are enabled for that monitor.
+configured channel. It is also sent to the link owner's DM only when DM
+notifications are enabled for that link.
 
 ## 7. Vinted integration and action behavior
 
@@ -266,34 +256,56 @@ with no matching listings to the monitor loop.
 
 ### Autocop checkout behavior and safeguards
 
-The monitor's Autocop action is a checkout **attempt**, not a purchase. In live
+The link's Autocop action is a checkout **attempt**, not a purchase. In live
 mode, the bot issues a GET request to a Vinted checkout URL and reports the HTTP
 status. Even a successful HTTP response does not prove that Vinted reserved the
 item or completed a purchase; the user must verify the result and complete any
 payment manually. The bot does not submit payment.
 
-Each user can enable or disable Autocop for their own monitors. The database
-checks the monitor owner when saving those preferences. Live attempts require:
+Each user has a separately encrypted Vinted token and can enable or disable
+Autocop for their own links. The database checks the link owner when
+saving those preferences and when authorizing a checkout attempt. Live attempts
+require:
 
-1. The monitor's `autocop_enabled` flag is enabled.
-2. The shared `VINTED_TOKEN` is present, the listing has a valid positive price
-   and ID, and its currency is EUR.
+1. The link's `autocop_enabled` flag is enabled.
+2. The link owner has a decryptable Vinted token; the listing has a valid
+   positive ID and price and is denominated in EUR.
 3. The daily checkout-attempt limits have not been reached.
 
-An enabled monitor sends live checkout attempts; there is no dry-run mode.
-Invalid limit configuration causes startup validation to fail. The Vinted token
-and daily caps are shared across users; `AUTOCOP_ADMIN_IDS` restricts who can
-replace the token in the dashboard, but is not required for users to toggle
-their own monitors.
+An enabled link sends live checkout attempts; there is no dry-run mode.
+Each HTTP checkout uses a separate session so one user's credentials or
+cookies are not reused for another user.
 
-The default caps are `MAX_DAILY_BUDGET=100.00` and
-`MAX_DAILY_ACTIONS=5`. MariaDB stores the sum of attempted listing prices and
-attempt count by UTC date; attempts are reserved transactionally before the
-network call and remain counted if the request fails. A listing ID can be
-attempted only once, including across bot restarts. These are conservative
-limits on checkout attempts, not a record of actual spending.
+There are three plan limits, applied separately to each user per UTC day:
+**Base** (50 EUR / 3 attempts), **Medio** (100 EUR / 5 attempts), and
+**Grande** (250 EUR / 10 attempts). The active plan is read from the
+`autocop_user_plans` table and assigned manually by the database administrator.
+Users without a row receive **Base** limits.
 
-The alert reports blocked, failed, or HTTP-response status explicitly.
+To assign or change a plan, upsert the user's Discord ID and plan key:
+
+```sql
+INSERT INTO autocop_user_plans (user_id, plan_key)
+VALUES (123456789012345678, 'medio')
+ON DUPLICATE KEY UPDATE plan_key = VALUES(plan_key);
+```
+
+Allowed keys are `base`, `medio`, and `grande`. Deleting a user's row resets
+their effective plan to **Base**:
+
+```sql
+DELETE FROM autocop_user_plans WHERE user_id = 123456789012345678;
+```
+
+MariaDB stores each user's attempted listing value and count by UTC date;
+attempts are reserved transactionally before the network call and remain
+counted if the request fails. A listing ID can be attempted once per user,
+including across bot restarts. These are limits on checkout attempts, not a
+record of actual spending.
+
+The alert includes Autocop's status in the same listing message, including
+when Autocop is disabled for that link, blocked, failed, or receives an
+HTTP response.
 Only a 2xx/3xx response produces a manual checkout link, and its label states
 that payment must be completed manually. The existing offer and favourite
 features do not call Vinted; the misleading offer button was removed from
@@ -317,26 +329,34 @@ be considered incomplete or inactive.
 The bot connects to MariaDB using the `MARIADB_*` variables in `.env`. The pool
 allows up to 10 connections. Tables are created at startup:
 
-- `monitors` — search URL, channel and owner IDs, interval, filters, and
-  Autocop flags, including each monitor's `last_seen_item_id` cursor.
-- `seen_items` — historical listing ID, associated monitor ID, title, price,
-  and timestamp. Existing rows are used to initialize cursors during migration;
-  active monitoring no longer uses this table for deduplication.
-- `settings` — key/value settings, including the one-time per-user Autocop
-  opt-in migration marker. The old `autocop_global` value no longer gates
-  attempts.
-- `autocop_daily_usage` — attempted listing value and count per UTC date.
-- `autocop_attempts` — one persistent checkout-attempt record per listing ID.
+- `monitors` — name, Discord channel and guild IDs, and owner ID.
+- `links` — Vinted search URL, monitor ID, filters, interval, per-link DM and
+  Autocop preferences, and the link's `last_seen_item_id` cursor. Deleting a
+  monitor cascades to its links.
+- `settings` — key/value settings, including the one-time
+  `monitor_link_structure_v2` migration marker. The old `autocop_global` value
+  no longer gates attempts.
+- `autocop_user_credentials` — encrypted Vinted token per Discord user.
+- `autocop_user_plans` — one manually assigned active plan per Discord user;
+  users without an entry use the Base plan.
+- `autocop_user_daily_usage` — attempted listing value and count per user and
+  UTC date.
+- `autocop_user_attempts` — one persistent checkout-attempt record per user
+  and listing ID.
+- `autocop_daily_usage` and `autocop_attempts` — legacy tables from the former
+  shared-token implementation; new attempts do not use them.
 
-Each monitor advances its own cursor independently, so the same listing may be
-sent by more than one monitor if it matches each monitor's search and filters.
+Each link advances its own cursor independently, so the same listing may be
+sent by multiple links if it matches each link's search and filters.
 The cursor advances only to the greatest numeric ID seen; IDs equal to or below
 the cursor are ignored. Each search examines only the newest 15 API listings.
-Legacy `seen_items` rows are not automatically deleted.
 
-The legacy SQLite file at `data/vinted_bot.sqlite` is retained as a backup; the
-running application uses MariaDB. The SQLite-to-MariaDB import completed with
-9 monitor rows, 133 seen-item rows, and 1 setting row at migration time.
+The first startup without the `monitor_link_structure_v2` marker intentionally
+drops the old `monitors`, `links`, and `seen_items` tables before creating the
+new schema. This clears legacy monitor/link data so users can create monitors
+and links with the new hierarchy. It does not intentionally delete Autocop
+credentials, plans, daily usage, or attempt history. Back up MariaDB before
+starting the bot if old records might still be needed.
 
 ## 9. Configuration and running
 
@@ -351,12 +371,16 @@ Do not commit it or share its secret values.
 | `MARIADB_DATABASE` | Yes | Database name |
 | `MARIADB_HOST` | No | Defaults to `127.0.0.1` |
 | `MARIADB_PORT` | No | Defaults to `3306` |
-| `VINTED_TOKEN` | No | Token used by Vinted action requests |
-| `AUTOCOP_ADMIN_IDS` | Optional | Comma-separated Discord user IDs authorized to change the shared Vinted token through the dashboard; not needed to use Autocop |
-| `MAX_DAILY_BUDGET` | No | Defaults to `100.00` EUR of attempted listing value per UTC day |
-| `MAX_DAILY_ACTIONS` | No | Defaults to 5 checkout attempts per UTC day |
+| `AUTOCOP_ENCRYPTION_KEY` | Needed to save tokens | Fernet key used to encrypt user tokens in MariaDB; generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
 | `MONITOR_PARENT_CHANNEL_ID` | No | Existing monitor category ID; defaults to `0` (unconfigured) |
 | `COMMAND_CHANNEL_ID` | No | Existing command channel ID; defaults to `0` (unconfigured) |
+
+Do not store a shared `VINTED_TOKEN` in `.env`; users add their own tokens
+through `/autocop imposta` or `/dashboard main`. Keep `AUTOCOP_ENCRYPTION_KEY`
+stable and backed up:
+if it is lost, each user must configure their token again. The former
+`MAX_DAILY_BUDGET` and `MAX_DAILY_ACTIONS` variables are no longer used; limits
+come from `autocop_user_plans`.
 
 Install dependencies with `python -m pip install -r requirements.txt`, then
 start with `python bot.py`. `AVVIA.command` is a macOS/Linux-style launcher
@@ -370,7 +394,7 @@ Create the monitor category and command text channel manually in Discord before
 configuring the bot. Copy their IDs (enable Developer Mode in Discord if needed)
 into the corresponding `.env` variables. The dashboard commands publish in
 their invocation channel, so no dashboard channel ID is needed. The bot
-verifies configured IDs, creates per-monitor text channels inside the configured
+verifies configured IDs, creates monitor text channels inside the configured
 category, and does not create categories.
 
 ## 10. Operational considerations and limitations
@@ -379,16 +403,16 @@ category, and does not create categories.
   the monitor loop. Slow Vinted responses can block the bot's event loop.
 - Each search examines only the newest 15 results. If more than 15 new items
   appear between checks, older items may not be observed.
-- A single exception while processing monitors is caught around the whole loop
-  iteration; remaining monitors may wait until the next iteration.
+- A single exception while processing links is caught around the whole loop
+  iteration; remaining links may wait until the next iteration.
 - Alert delivery errors are caught inside `send_alert()`. The monitor then
   advances its cursor even if channel delivery or an enabled DM failed, so it
   may not retry.
 - The monitor's last-check timestamps and Autocop limits are process-local.
   Running multiple bot instances is not coordinated and may cause duplicate
   work.
-- There is no per-user or per-server data isolation in database queries or the
-  Autocop settings. The bot is currently designed around one shared deployment.
+- Monitor and token data are scoped to their Discord user owner; each user can
+  configure Autocop independently in a shared deployment.
 - The `/dashboard` command creates new panel messages each time it is run.
 - `on_ready` performs cog setup and command synchronization each time Discord
   reports the client ready; repeated reconnect behavior should be monitored.
@@ -398,15 +422,15 @@ category, and does not create categories.
 | File | Responsibility |
 |---|---|
 | `bot.py` | Loads configuration, starts Discord client, initializes cogs and database |
-| `cogs/commands.py` | Prefix/slash commands, server setup, monitor creation/removal/listing |
+| `cogs/commands.py` | Prefix/slash commands, server setup, monitor and link management |
 | `cogs/monitor.py` | Periodic checks, filtering orchestration, alert delivery, Autocop trigger |
-| `core/dashboard_views.py` | Account, filter, and Autocop dashboard components |
-| `core/monitor_channels.py` | Creates, resolves, and migrates per-monitor text channels |
+| `core/dashboard_views.py` | Account, monitor/link, and Autocop dashboard components |
+| `core/monitor_channels.py` | Creates, resolves, and migrates monitor text channels |
 | `core/autocop.py` | Strict Autocop configuration, admin allow-list, limits, and result model |
 | `core/vinted_client.py` | Search URL parsing, Vinted catalogue requests, formatting and filters |
 | `core/vinted_actions.py` | Checkout request and currently stubbed offer/favourite-related actions |
 | `core/views.py` | Item action view and offer modal; not currently attached to monitor alerts |
-| `core/database.py` | MariaDB schema, pool lifecycle, monitor/settings/seen-item operations |
+| `core/database.py` | MariaDB schema, pool lifecycle, monitor/link and Autocop data operations |
 | `requirements.txt` | Python package dependencies |
 | `data/vinted_bot.sqlite` | Retained legacy SQLite backup; not used by the running bot |
 

@@ -47,7 +47,7 @@ async def ensure_monitor_channel(
     if guild_id is not None and category.guild.id != guild_id:
         raise ValueError("The configured monitor category is not in this server.")
 
-    channel_name = monitor_name[:100]
+    channel_name = monitor_name.strip().lower().replace(" ", "-")[:100]
     if current_channel_id and current_channel_id != category.id:
         try:
             current_channel = await _get_channel(client, current_channel_id)
@@ -61,10 +61,6 @@ async def ensure_monitor_channel(
                 current_channel = await current_channel.edit(name=channel_name)
             return current_channel, False
 
-    channel = _find_monitor_channel(category, channel_name)
-    if channel is not None:
-        return channel, False
-
     channel = await category.create_text_channel(
         name=channel_name,
         reason=f"Vinted monitor: {monitor_name}",
@@ -73,50 +69,17 @@ async def ensure_monitor_channel(
 
 
 def build_monitor_channel_embed(monitor: dict) -> discord.Embed:
-    min_price = monitor.get("min_price")
-    max_price = monitor.get("max_price")
-    prices = []
-    if min_price is not None:
-        prices.append(f"Min: €{min_price:.2f}")
-    if max_price is not None:
-        prices.append(f"Max: €{max_price:.2f}")
-    price_range = "  •  ".join(prices) if prices else "—"
     embed = discord.Embed(
         title=f"📡 Monitor: {monitor['name']}",
         description=(
-            "Canale pronto. I nuovi annunci corrispondenti verranno pubblicati qui."
+            "Canale pronto. Aggiungi uno o più link di ricerca per ricevere "
+            "qui i nuovi annunci corrispondenti."
         ),
         color=0x5865F2,
     )
     embed.add_field(
-        name="Intervallo",
-        value=f"{monitor.get('check_interval', 30)} s",
-        inline=True,
-    )
-    embed.add_field(name="Prezzo", value=price_range, inline=True)
-    embed.add_field(
-        name="Autocop",
-        value="Attivo" if monitor.get("autocop_enabled") else "Disattivato",
-        inline=True,
-    )
-    embed.add_field(
-        name="DM attivi",
-        value="Sì" if monitor.get("dm_enabled") else "No",
-        inline=True,
-    )
-    embed.add_field(
-        name="Parole incluse",
-        value=str(monitor.get("whitelisted_words") or "Nessuna")[:1024],
-        inline=False,
-    )
-    embed.add_field(
-        name="Parole escluse",
-        value=str(monitor.get("blacklisted_words") or "Nessuna")[:1024],
-        inline=False,
-    )
-    embed.add_field(
-        name="Ricerca Vinted",
-        value=str(monitor.get("url") or "Non configurata")[:1024],
+        name="Link",
+        value="Ancora nessun link. Usa `/link aggiungi` per configurare una ricerca.",
         inline=False,
     )
     embed.set_footer(text="WinterX • Specifiche del monitor")

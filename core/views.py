@@ -66,13 +66,17 @@ class ItemActionsView(ui.View):
         from core.vinted_actions import VintedActions
         actions = VintedActions()
         await interaction.response.defer(ephemeral=True)
-        result = await actions.attempt_checkout({
-            "id": self.item_id,
-            "title": self.item_title,
-            "price": self.item_price,
-            "url": self.item_url,
-            "currency": "EUR" if self.currency_sym == "€" else None,
-        }, monitor_id=self.monitor_id)
+        result = await actions.attempt_checkout(
+            {
+                "id": self.item_id,
+                "title": self.item_title,
+                "price": self.item_price,
+                "url": self.item_url,
+                "currency": "EUR" if self.currency_sym == "€" else None,
+            },
+            monitor_id=self.monitor_id,
+            user_id=interaction.user.id,
+        )
 
         if result.checkout_url:
             view = ui.View()

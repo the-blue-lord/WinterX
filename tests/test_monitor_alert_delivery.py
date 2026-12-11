@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
+from core.autocop import AutocopResult
 from cogs.monitor import MonitorCog
 
 
@@ -47,6 +48,22 @@ class MonitorAlertDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         user.send.assert_awaited_once()
         channel.send.assert_awaited_once()
+
+    async def test_autocop_result_is_in_the_listing_embed(self):
+        cog, channel, _, monitor, item = self.make_alert(False)
+        result = AutocopResult(
+            "disabled",
+            "Non avviato: Autocop è disattivato per questo monitor.",
+        )
+
+        await cog.send_alert(channel, monitor, item, autocop_result=result)
+
+        channel.send.assert_awaited_once()
+        embed = channel.send.await_args.kwargs["embeds"][0]
+        autocop_field = next(
+            field for field in embed.fields if field.name == "⚡ Autocop"
+        )
+        self.assertEqual(autocop_field.value, result.message)
 
 
 if __name__ == "__main__":

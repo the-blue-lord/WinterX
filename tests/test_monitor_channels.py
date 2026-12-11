@@ -77,7 +77,7 @@ class MonitorChannelTests(unittest.IsolatedAsyncioTestCase):
             reason="Vinted monitor: monitor",
         )
 
-    async def test_channel_announcement_mentions_owner_and_includes_specs(self):
+    async def test_channel_announcement_mentions_owner_and_describes_empty_monitor(self):
         channel = MagicMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
 
@@ -85,15 +85,7 @@ class MonitorChannelTests(unittest.IsolatedAsyncioTestCase):
             channel,
             {
                 "name": "ralph-lauren",
-                "url": "https://www.vinted.it/catalog?search_text=ralph",
                 "user_id": 321,
-                "check_interval": 20,
-                "min_price": None,
-                "max_price": 25,
-                "whitelisted_words": "vintage",
-                "blacklisted_words": "fake",
-                "autocop_enabled": True,
-                "dm_enabled": True,
             },
         )
 
@@ -101,43 +93,17 @@ class MonitorChannelTests(unittest.IsolatedAsyncioTestCase):
         message = channel.send.await_args.kwargs
         self.assertEqual(message["content"], "<@321>")
         self.assertEqual(message["embed"].title, "📡 Monitor: ralph-lauren")
-        self.assertEqual(message["embed"].fields[0].value, "20 s")
-        self.assertEqual(message["embed"].fields[1].value, "Max: €25.00")
-        self.assertEqual(message["embed"].fields[2].value, "Attivo")
-        self.assertEqual(message["embed"].fields[3].name, "DM attivi")
-        self.assertEqual(message["embed"].fields[3].value, "Sì")
-        self.assertEqual(message["embed"].fields[4].value, "vintage")
-        self.assertEqual(message["embed"].fields[5].value, "fake")
+        self.assertEqual(
+            message["embed"].fields[0].value,
+            "Ancora nessun link. Usa `/link aggiungi` per configurare una ricerca.",
+        )
+        self.assertIn("più link", message["embed"].description)
 
-    def test_monitor_embed_defaults_dm_notifications_to_disabled(self):
+    def test_monitor_embed_prompts_for_a_link(self):
         embed = build_monitor_channel_embed({"name": "monitor"})
 
-        dm_field = next(field for field in embed.fields if field.name == "DM attivi")
-        self.assertEqual(dm_field.value, "No")
-
-    async def test_price_field_only_shows_configured_bounds(self):
-        channel = MagicMock(spec=discord.TextChannel)
-        channel.send = AsyncMock()
-        cases = (
-            (10, None, "Min: €10.00"),
-            (None, 25, "Max: €25.00"),
-            (10, 25, "Min: €10.00  •  Max: €25.00"),
-            (None, None, "—"),
-        )
-
-        for min_price, max_price, expected in cases:
-            with self.subTest(min_price=min_price, max_price=max_price):
-                channel.send.reset_mock()
-                await announce_monitor_channel(
-                    channel,
-                    {
-                        "name": "monitor",
-                        "min_price": min_price,
-                        "max_price": max_price,
-                    },
-                )
-                embed = channel.send.await_args.kwargs["embed"]
-                self.assertEqual(embed.fields[1].value, expected)
+        self.assertEqual(len(embed.fields), 1)
+        self.assertIn("/link aggiungi", embed.fields[0].value)
 
     async def test_startup_migration_announces_new_channel(self):
         monitor = {

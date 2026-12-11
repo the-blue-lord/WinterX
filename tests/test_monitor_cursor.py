@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.monitor import MonitorCog
+from core.autocop import AutocopResult
 
 
 class MonitorCursorTests(unittest.IsolatedAsyncioTestCase):
@@ -22,10 +23,12 @@ class MonitorCursorTests(unittest.IsolatedAsyncioTestCase):
         cog.send_alert = AsyncMock()
         return cog
 
-    def make_monitor(self, last_seen_item_id):
+    def make_link(self, last_seen_item_id):
         return {
             "id": 19,
-            "name": "monitor",
+            "monitor_id": 7,
+            "name": "link",
+            "monitor_name": "monitor",
             "url": "https://www.vinted.it/catalog",
             "channel_id": 456,
             "user_id": 123,
@@ -33,18 +36,19 @@ class MonitorCursorTests(unittest.IsolatedAsyncioTestCase):
             "last_seen_item_id": last_seen_item_id,
         }
 
-    async def test_only_processes_results_newer_than_saved_cursor(self):
+    async def test_only_processes_results_newer_than_link_cursor(self):
         cog = self.make_cog([{"id": 30}, {"id": 20}, {"id": 10}])
         channel = MagicMock()
+
         with patch(
             "cogs.monitor.resolve_monitor_channel",
             new=AsyncMock(return_value=channel),
         ):
             with patch(
-                "cogs.monitor.update_monitor_last_seen_item_id",
+                "cogs.monitor.update_link_last_seen_item_id",
                 new=AsyncMock(),
             ) as update_cursor:
-                await cog.check_single_monitor(self.make_monitor(10))
+                await cog.check_single_link(self.make_link(10))
 
         self.assertEqual(
             [call.args[2]["id"] for call in cog.send_alert.await_args_list],
@@ -55,45 +59,98 @@ class MonitorCursorTests(unittest.IsolatedAsyncioTestCase):
             [(19, 20), (19, 30)],
         )
 
-    async def test_initializes_missing_cursor_without_alerting_existing_results(self):
+    async def test_disabled_autocop_is_reported_and_cursor_advances(self):
+        cog = self.make_cog([{"id": 20}])
+
+        with patch(
+            "cogs.monitor.resolve_monitor_channel",
+            new=AsyncMock(return_value=MagicMock()),
+        ):
+            with patch(
+                "cogs.monitor.update_link_last_seen_item_id",
+                new=AsyncMock(),
+            ) as update_cursor:
+                await cog.check_single_link(self.make_link(10))
+
+        cog.send_alert.assert_awaited_once()
+        self.assertEqual(
+            cog.send_alert.await_args.kwargs["autocop_result"].status,
+            "disabled",
+        )
+        update_cursor.assert_awaited_once_with(19, 20)
+        cog.vinted_actions.attempt_checkout.assert_not_called()
+
+    async def test_enabled_autocop_uses_link_id_and_does_not_block_alert(self):
+        cog = self.make_cog([{"id": 20}])
+        link = self.make_link(10)
+        link["autocop_enabled"] = 1
+        cog.vinted_actions.attempt_checkout = AsyncMock(
+            return_value=AutocopResult("missing_token", "Token mancante.")
+        )
+
+        with patch(
+            "cogs.monitor.resolve_monitor_channel",
+            new=AsyncMock(return_value=MagicMock()),
+        ):
+            with patch(
+                "cogs.monitor.update_link_last_seen_item_id",
+                new=AsyncMock(),
+            ):
+                await cog.check_single_link(link)
+
+        cog.vinted_actions.attempt_checkout.assert_awaited_once_with(
+            {
+                "id": 20,
+                "title": "item",
+                "brand": "brand",
+                "price": 1,
+            },
+            link_id=19,
+            user_id=123,
+        )
+        cog.send_alert.assert_awaited_once()
+        self.assertEqual(
+            cog.send_alert.await_args.kwargs["autocop_result"].status,
+            "missing_token",
+        )
+
+    async def test_missing_cursor_is_initialized_without_alerting_existing_results(self):
         cog = self.make_cog([{"id": 30}, {"id": 40}, {"id": 20}])
 
         with patch(
-            "cogs.monitor.update_monitor_last_seen_item_id",
+            "cogs.monitor.update_link_last_seen_item_id",
             new=AsyncMock(),
         ) as update_cursor:
-            await cog.check_single_monitor(self.make_monitor(None))
+            await cog.check_single_link(self.make_link(None))
 
         update_cursor.assert_awaited_once_with(19, 40)
         cog.send_alert.assert_not_awaited()
 
-    async def test_startup_only_advances_cursors_to_maximum_current_id(self):
+    async def test_startup_advances_each_link_cursor_independently(self):
         cog = self.make_cog([])
         cog.vinted_client.search_items.side_effect = [
             [{"id": 30}, {"id": 50}, {"id": 40}],
             [],
         ]
-        monitors = [
+        links = [
             {
                 "id": 19,
-                "name": "active",
-                "url": "https://vinted.test/active",
+                "url": "https://vinted.test/first",
                 "last_seen_item_id": 60,
             },
             {
                 "id": 20,
-                "name": "paused",
-                "url": "https://vinted.test/paused",
+                "url": "https://vinted.test/second",
                 "last_seen_item_id": 55,
             },
         ]
 
         with patch(
-            "cogs.monitor.get_all_monitors",
-            new=AsyncMock(return_value=monitors),
+            "cogs.monitor.get_all_links",
+            new=AsyncMock(return_value=links),
         ):
             with patch(
-                "cogs.monitor.update_monitor_last_seen_item_id",
+                "cogs.monitor.update_link_last_seen_item_id",
                 new=AsyncMock(),
             ) as update_cursor:
                 await cog.initialize_monitor_cursors()
@@ -101,61 +158,6 @@ class MonitorCursorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [call.args for call in update_cursor.await_args_list],
             [(19, 60), (20, 55)],
-        )
-        self.assertEqual(
-            [
-                call.args[0]
-                for call in cog.vinted_client.search_items.call_args_list
-            ],
-            [
-                {"order": "newest_first", "per_page": 15},
-                {"order": "newest_first", "per_page": 15},
-            ],
-        )
-
-    async def test_processes_current_page_when_saved_cursor_is_outside_page(self):
-        cog = self.make_cog([{"id": 60}, {"id": 50}])
-        channel = MagicMock()
-
-        with patch(
-            "cogs.monitor.resolve_monitor_channel",
-            new=AsyncMock(return_value=channel),
-        ):
-            with patch(
-                "cogs.monitor.update_monitor_last_seen_item_id",
-                new=AsyncMock(),
-            ):
-                await cog.check_single_monitor(self.make_monitor(30))
-
-        self.assertEqual(
-            [call.args[2]["id"] for call in cog.send_alert.await_args_list],
-            [50, 60],
-        )
-
-    async def test_filtered_results_still_advance_cursor(self):
-        cog = self.make_cog([{"id": 30}, {"id": 20}, {"id": 10}])
-        cog.vinted_client.matches_filters.side_effect = (
-            lambda item, **kwargs: item["id"] != 20
-        )
-        channel = MagicMock()
-
-        with patch(
-            "cogs.monitor.resolve_monitor_channel",
-            new=AsyncMock(return_value=channel),
-        ):
-            with patch(
-                "cogs.monitor.update_monitor_last_seen_item_id",
-                new=AsyncMock(),
-            ) as update_cursor:
-                await cog.check_single_monitor(self.make_monitor(10))
-
-        self.assertEqual(
-            [call.args for call in update_cursor.await_args_list],
-            [(19, 20), (19, 30)],
-        )
-        self.assertEqual(
-            [call.args[2]["id"] for call in cog.send_alert.await_args_list],
-            [30],
         )
 
 

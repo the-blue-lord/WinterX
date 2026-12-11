@@ -1,3 +1,4 @@
+import aiomysql
 import discord
 from discord.ext import commands, tasks
 import logging
@@ -5,9 +6,8 @@ import asyncio
 import time
 from typing import Optional
 from core.database import (
-    get_active_monitors,
-    get_all_monitors,
-    update_monitor_last_seen_item_id,
+    get_all_links,
+    update_link_last_seen_item_id,
 )
 from core.vinted_client import VintedClient
 from core.vinted_actions import VintedActions
@@ -31,10 +31,10 @@ class MonitorCog(commands.Cog):
     @tasks.loop(seconds=0.3)
     async def monitor_loop(self):
         try:
-            monitors = await get_active_monitors()
+            links = await get_all_links()
             now = time.time()
 
-            for m in monitors:
+            for m in links:
                 m_id = m["id"]
                 interval = m["check_interval"] if m["check_interval"] is not None else 1.0
                 last_time = self.last_check_times.get(m_id, 0)
@@ -43,7 +43,7 @@ class MonitorCog(commands.Cog):
                     continue
 
                 self.last_check_times[m_id] = now
-                await self.check_single_monitor(m)
+                await self.check_single_link(m)
                 self.check_count += 1
                 if self.check_count % 30 == 0:
                     logger.info(f"🔄 Loop attivo: {self.check_count} controlli effettuati sui monitor.")
@@ -58,9 +58,9 @@ class MonitorCog(commands.Cog):
         await self.initialize_monitor_cursors()
 
     async def initialize_monitor_cursors(self):
-        monitors = await get_all_monitors()
-        for monitor in monitors:
-            params = self.vinted_client.parse_vinted_url(monitor["url"])
+        links = await get_all_links()
+        for link in links:
+            params = self.vinted_client.parse_vinted_url(link["url"])
             params["order"] = "newest_first"
             params["per_page"] = 15
             items = self.vinted_client.search_items(params)
@@ -69,31 +69,31 @@ class MonitorCog(commands.Cog):
                 for item in items
                 if item.get("id") is not None
             ]
-            last_seen_item_id = monitor.get("last_seen_item_id")
+            last_seen_item_id = link.get("last_seen_item_id")
             if last_seen_item_id is not None:
                 item_ids.append(int(last_seen_item_id))
             newest_item_id = max(item_ids) if item_ids else None
             if newest_item_id is None:
                 logger.info(
-                    "No startup listings found for monitor %s; its cursor is unchanged",
-                    monitor["id"],
+                    "No startup listings found for link %s; its cursor is unchanged",
+                    link["id"],
                 )
             else:
-                await update_monitor_last_seen_item_id(
-                    monitor["id"],
+                await update_link_last_seen_item_id(
+                    link["id"],
                     newest_item_id,
                 )
                 logger.info(
-                    "Startup cursor for monitor %s set to maximum item ID %s",
-                    monitor["id"],
+                    "Startup cursor for link %s set to maximum item ID %s",
+                    link["id"],
                     newest_item_id,
                 )
 
-    async def check_single_monitor(self, monitor_data):
-        monitor_data = dict(monitor_data)
-        url = monitor_data["url"]
-        channel_id = monitor_data["channel_id"]
-        monitor_id = monitor_data["id"]
+    async def check_single_link(self, link_data):
+        link_data = dict(link_data)
+        url = link_data["url"]
+        channel_id = link_data["channel_id"]
+        link_id = link_data["id"]
 
         parsed_params = self.vinted_client.parse_vinted_url(url)
         # Always order newest first
@@ -104,7 +104,7 @@ class MonitorCog(commands.Cog):
         if not items:
             return
 
-        last_seen_item_id = monitor_data.get("last_seen_item_id")
+        last_seen_item_id = link_data.get("last_seen_item_id")
         if last_seen_item_id is None:
             item_ids = [
                 int(item["id"])
@@ -113,8 +113,8 @@ class MonitorCog(commands.Cog):
             ]
             newest_item_id = max(item_ids) if item_ids else None
             if newest_item_id is not None:
-                await update_monitor_last_seen_item_id(
-                    monitor_id,
+                await update_link_last_seen_item_id(
+                    link_id,
                     newest_item_id,
                 )
             return
@@ -141,43 +141,66 @@ class MonitorCog(commands.Cog):
             # Check user-defined filters
             if not self.vinted_client.matches_filters(
                 formatted,
-                min_price=monitor_data.get("min_price"),
-                max_price=monitor_data.get("max_price"),
-                whitelisted_words=monitor_data.get("whitelisted_words"),
-                blacklisted_words=monitor_data.get("blacklisted_words")
+                min_price=link_data.get("min_price"),
+                max_price=link_data.get("max_price"),
+                whitelisted_words=link_data.get("whitelisted_words"),
+                blacklisted_words=link_data.get("blacklisted_words"),
             ):
-                await update_monitor_last_seen_item_id(monitor_id, item_id)
+                await update_link_last_seen_item_id(link_id, item_id)
                 continue
 
             try:
                 channel = await resolve_monitor_channel(self.bot, channel_id)
             except (discord.HTTPException, TypeError):
                 logger.exception(
-                    "Could not resolve channel %s for monitor %s",
+                    "Could not resolve channel %s for link %s",
                     channel_id,
-                    monitor_id,
+                    link_id,
                 )
                 channel = None
 
-            # --- AUTOCOP CHECKOUT ATTEMPT ---
-            autocop_result = None
-            is_monitor_autocop = bool(monitor_data.get("autocop_enabled", 0))
+            # Always report whether Autocop ran, including when it is disabled.
+            link_autocop_enabled = bool(link_data.get("autocop_enabled", 0))
 
-            if is_monitor_autocop and channel is None:
+            if not link_autocop_enabled:
+                autocop_result = AutocopResult(
+                    "disabled",
+                    "Non avviato: Autocop è disattivato per questo link.",
+                )
+            elif link_data.get("user_id") is None:
+                autocop_result = AutocopResult(
+                    "missing_owner",
+                    "Non avviato: il link non è associato a un proprietario.",
+                )
+            elif channel is None:
                 autocop_result = AutocopResult(
                     "channel_error",
-                    "Checkout non avviato: canale del monitor non disponibile.",
+                    "Non avviato: il canale associato al monitor non è disponibile.",
                 )
-            elif is_monitor_autocop:
-                autocop_result = await self.vinted_actions.attempt_checkout(
-                    formatted,
-                    monitor_id=monitor_id,
-                )
+            else:
+                try:
+                    autocop_result = await self.vinted_actions.attempt_checkout(
+                        formatted,
+                        link_id=link_id,
+                        user_id=link_data["user_id"],
+                    )
+                except (aiomysql.Error, RuntimeError):
+                    logger.exception(
+                        "Autocop failed before checkout for link %s item %s user %s",
+                        link_id,
+                        item_id,
+                        link_data["user_id"],
+                    )
+                    autocop_result = AutocopResult(
+                        "internal_error",
+                        "Non avviato: errore temporaneo nel controllo Autocop. "
+                        "L'annuncio è stato notificato comunque.",
+                    )
 
             # Send the listing and the explicit checkout-attempt result.
-            await self.send_alert(channel, monitor_data, formatted, autocop_result=autocop_result)
+            await self.send_alert(channel, link_data, formatted, autocop_result=autocop_result)
 
-            await update_monitor_last_seen_item_id(monitor_id, item_id)
+            await update_link_last_seen_item_id(link_id, item_id)
 
     async def send_alert(
         self,
@@ -186,22 +209,28 @@ class MonitorCog(commands.Cog):
         item: dict,
         autocop_result: AutocopResult = None,
     ):
-        m_name = monitor_data.get("name", "Vinted")
+        link_name = monitor_data.get("name", "Vinted")
+        monitor_name = monitor_data.get("monitor_name", "Monitor")
+        m_name = f"{monitor_name} • {link_name}"
         user_id = monitor_data.get("user_id")
         flag = item.get("flag", "🇮🇹")
         color = 0x2b2d31
         if autocop_result:
-            color = (
-                0xf1c40f
-                if autocop_result.status == "response_received"
-                else 0xe74c3c
-            )
+            if autocop_result.status == "response_received":
+                color = 0xf1c40f
+            elif autocop_result.status == "blocked":
+                color = 0xe67e22
+            elif autocop_result.status != "disabled":
+                color = 0xe74c3c
         
         # Main embed matching Resell Vault
         embed = discord.Embed(
             title=f"{flag} {item['title']} | {item['price_text']}",
             url=item["url"],
-            description=f"Nuovo annuncio per **{item['brand']}**",
+            description=(
+                f"Nuovo annuncio per **{item['brand']}**\n"
+                f"Link **{link_name}** nel monitor **{monitor_name}**"
+            ),
             color=color,
         )
         embed.set_author(name=item["seller_name"])
@@ -219,7 +248,7 @@ class MonitorCog(commands.Cog):
         embed.add_field(name="💰 Price", value=item["price_text"], inline=True)
         if autocop_result:
             embed.add_field(
-                name="Autocop",
+                name="⚡ Autocop",
                 value=autocop_result.message,
                 inline=False,
             )
@@ -254,7 +283,7 @@ class MonitorCog(commands.Cog):
                 emoji="⚡",
             ))
 
-        # DM delivery is opt-in per monitor; channel delivery is always attempted.
+        # DM delivery is opt-in per link; channel delivery is always attempted.
         if user_id and monitor_data.get("dm_enabled", False):
             try:
                 user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)

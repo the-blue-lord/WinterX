@@ -4,20 +4,25 @@ from discord.ext import commands
 import logging
 from core.database import (
     delete_monitor,
-    get_all_monitors,
+    delete_link,
+    get_all_links,
+    get_link_by_id,
+    get_links_by_user,
+    get_monitor_by_id,
     get_monitors_by_user,
-    set_monitor_dm_enabled,
+    set_link_autocop_enabled,
+    set_link_dm_enabled,
 )
 from core.channel_config import get_configured_category, get_configured_text_channel
-from core.monitor_channels import build_monitor_channel_embed
 from core.vinted_client import VintedClient
+from cogs.help import HelpView, build_help_embed
 from core.dashboard_views import (
     AutocopLaunchView,
     FiltersPanelView,
-    NewFilterModal,
     VintedAccountView,
-    build_monitor_list_embed,
+    open_autocop_settings_modal,
 )
+from core.monitor_views import NewLinkModal, NewMonitorModal, prompt_for_link_monitor
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +34,15 @@ class CommandsCog(commands.Cog):
     )
     monitor_group = app_commands.Group(
         name="monitor",
-        description="Gestisce i monitor Vinted",
+        description="Crea o rimuove i canali monitor",
+    )
+    link_group = app_commands.Group(
+        name="link",
+        description="Gestisce le ricerche Vinted dentro i monitor",
+    )
+    autocop_group = app_commands.Group(
+        name="autocop",
+        description="Configura il tuo account Autocop",
     )
 
     def __init__(self, bot: commands.Bot, vinted_client: VintedClient):
@@ -60,9 +73,9 @@ class CommandsCog(commands.Cog):
         )
 
     async def _run_test(self, channel: discord.abc.Messageable):
-        monitors = await get_all_monitors()
-        url = monitors[0]["url"] if monitors else "https://www.vinted.it/catalog?search_text=ralph+lauren&order=newest_first"
-        m_name = monitors[0]["name"] if monitors else "Test Ralph Lauren"
+        links = await get_all_links()
+        url = links[0]["url"] if links else "https://www.vinted.it/catalog?search_text=ralph+lauren&order=newest_first"
+        m_name = links[0]["name"] if links else "Test Ralph Lauren"
 
         params = self.vinted_client.parse_vinted_url(url)
         items = self.vinted_client.search_items(params)
@@ -107,6 +120,18 @@ class CommandsCog(commands.Cog):
     @app_commands.default_permissions(manage_channels=True)
     async def dashboard_autocop(self, interaction: discord.Interaction):
         await self._publish_dashboard_panel(interaction, "autocop", "dashboard Autocop")
+
+    @dashboard_group.command(name="help", description="Pubblica la guida interattiva in questo canale")
+    @app_commands.default_permissions(manage_channels=True)
+    async def dashboard_help(self, interaction: discord.Interaction):
+        await self._publish_dashboard_panel(interaction, "help", "guida")
+
+    @autocop_group.command(
+        name="imposta",
+        description="Imposta o aggiorna il tuo token Vinted personale",
+    )
+    async def autocop_imposta(self, interaction: discord.Interaction):
+        await open_autocop_settings_modal(interaction)
 
     async def _publish_dashboard_panel(
         self,
@@ -156,9 +181,9 @@ class CommandsCog(commands.Cog):
         embed1 = discord.Embed(
             title="👤 V. 1 Monitor - Account Vinted",
             description=(
-                "Il token Vinted serve per i tentativi di checkout Autocop. "
+                "Collega il tuo token Vinted personale per i tentativi di checkout Autocop. "
                 "Il pannello non verifica la sessione o i dati di consegna e non invia pagamenti.\n\n"
-                "• **Token**: configurabile dagli amministratori Autocop\n"
+                "• **Token**: cifrato e associato al tuo account\n"
                 "• **Checkout**: tentativo non garantito; verifica manualmente su Vinted\n"
                 "• **Pagamento**: sempre manuale"
             ),
@@ -167,12 +192,12 @@ class CommandsCog(commands.Cog):
 
         # 2. Panel 2: Filters
         embed2 = discord.Embed(
-            title="📋 V. 1 Monitor - Filtri",
+            title="📋 Monitor e link",
             description=(
-                "Crea i tuoi filtri e ricevi i nuovi annunci corrispondenti nei canali dedicati. "
-                "Le notifiche DM sono opzionali e si gestiscono con `/monitor dm`.\n\n"
-                "• **Nuovo Filtro**: Incolla il link di ricerca Vinted e imposta prezzo e parole chiave.\n"
-                "• **I Miei Filtri**: Visualizza o modifica i filtri salvati."
+                "Un monitor crea un canale; aggiungi al suo interno una o più ricerche.\n\n"
+                "• **Aggiungi monitor**: crea un monitor vuoto e il relativo canale.\n"
+                "• **Aggiungi link**: scegli un monitor, poi configura la ricerca Vinted.\n"
+                "• **I miei monitor**: visualizza i tuoi canali e i link associati."
             ),
             color=0x2ecc71
         )
@@ -181,9 +206,9 @@ class CommandsCog(commands.Cog):
         embed3 = discord.Embed(
             title="V. 1 Monitor - Autocop",
             description=(
-                "Autocop può tentare di aprire il checkout per gli annunci corrispondenti ai filtri abilitati. "
+                "Autocop può tentare di aprire il checkout per gli annunci corrispondenti ai link abilitati. "
                 "Non conferma prenotazioni e non invia pagamenti.\n\n"
-                "• **Configura**: scegli i filtri e abilita o disabilita Autocop.\n"
+                "• **Configura**: scegli i link e abilita o disabilita Autocop.\n"
                 "• **Pagamento**: verifica il checkout e paga manualmente su Vinted.\n"
                 "• **Sicurezza**: il tentativo live richiede tutte le protezioni e i limiti configurati."
             ),
@@ -195,6 +220,11 @@ class CommandsCog(commands.Cog):
             await channel.send(embed=embed2, view=FiltersPanelView(self.vinted_client))
         elif panel == "autocop":
             await channel.send(embed=embed3, view=AutocopLaunchView())
+        elif panel == "help":
+            await channel.send(
+                embed=build_help_embed(()),
+                view=HelpView(fork_to_ephemeral=True),
+            )
         else:
             raise ValueError(f"Unknown dashboard panel: {panel}")
         return channel
@@ -260,24 +290,33 @@ class CommandsCog(commands.Cog):
         )
 
     @monitor_group.command(
-        name="add",
-        description="Aggiungi una ricerca Vinted tramite il modulo di creazione",
+        name="aggiungi",
+        description="Crea un monitor vuoto e il suo canale Discord",
     )
-    async def monitor_add(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(NewFilterModal(self.vinted_client))
+    async def monitor_aggiungi(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(NewMonitorModal())
 
-    @monitor_group.command(
-        name="list",
-        description="Elenca tutti i monitor Vinted configurati",
+    @link_group.command(
+        name="elenco",
+        description="Elenca i link di ricerca salvati",
     )
-    async def monitor_list(self, interaction: discord.Interaction):
-        monitors = await get_monitors_by_user(interaction.user.id)
+    async def link_elenco(self, interaction: discord.Interaction):
+        links = await get_links_by_user(interaction.user.id)
+        embed = discord.Embed(title="🔗 I tuoi link di ricerca", color=0x3498DB)
+        if not links:
+            embed.description = "Non hai ancora aggiunto link. Usa `/link aggiungi`."
+        for link in links:
+            embed.add_field(
+                name=f"{link['name']} • {link['monitor_name']}",
+                value=f"<#{link['channel_id']}>\n{link['url']}"[:1024],
+                inline=False,
+            )
         await interaction.response.send_message(
-            embed=build_monitor_list_embed(monitors),
+            embed=embed,
             ephemeral=True,
         )
 
-    async def _owned_monitor_channel_choices(
+    async def _owned_monitor_choices(
         self,
         interaction: discord.Interaction,
         current: str,
@@ -285,18 +324,21 @@ class CommandsCog(commands.Cog):
         if interaction.guild is None:
             return []
 
-        monitors = await get_monitors_by_user(interaction.user.id)
+        monitors = await get_monitors_by_user(
+            interaction.user.id,
+            interaction.guild.id if interaction.guild else None,
+        )
         query = current.casefold().strip()
         choices = []
         for monitor in monitors:
-            channel_id = int(monitor["channel_id"])
+            monitor_id = int(monitor["id"])
             monitor_name = monitor["name"]
             if query and query not in monitor_name.casefold():
                 continue
             choices.append(
                 app_commands.Choice(
                     name=monitor_name[:100],
-                    value=str(channel_id),
+                    value=str(monitor_id),
                 )
             )
             if len(choices) == 25:
@@ -304,16 +346,16 @@ class CommandsCog(commands.Cog):
         return choices
 
     @monitor_group.command(
-        name="remove",
-        description="Rimuovi un monitor selezionandolo per nome",
+        name="rimuovi",
+        description="Elimina un monitor, il suo canale e tutti i suoi link",
     )
     @app_commands.describe(
-        channel="Nome del monitor da eliminare",
+        monitor="Nome del monitor da eliminare",
     )
-    async def monitor_remove(
+    async def monitor_rimuovi(
         self,
         interaction: discord.Interaction,
-        channel: str,
+        monitor: str,
     ):
         guild = interaction.guild
         if guild is None:
@@ -324,26 +366,31 @@ class CommandsCog(commands.Cog):
             return
 
         try:
-            channel_id = int(channel)
+            monitor_id = int(monitor)
         except ValueError:
             await interaction.response.send_message(
-                "Seleziona un canale tra le opzioni dei tuoi monitor.",
+                "Seleziona un monitor tra le opzioni disponibili.",
                 ephemeral=True,
             )
             return
 
         monitors = await get_monitors_by_user(interaction.user.id)
         target = next(
-            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
+            (
+                entry for entry in monitors
+                if entry["id"] == monitor_id
+                and entry["guild_id"] == guild.id
+            ),
             None,
         )
         if not target:
             await interaction.response.send_message(
-                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                "Non ho trovato il monitor selezionato nel tuo account.",
                 ephemeral=True,
             )
             return
 
+        channel_id = int(target["channel_id"])
         channel_to_delete = guild.get_channel(channel_id)
         if channel_to_delete is None:
             try:
@@ -383,7 +430,7 @@ class CommandsCog(commands.Cog):
                 )
                 return
 
-        deleted = await delete_monitor(target["name"])
+        deleted = await delete_monitor(target["id"], interaction.user.id)
         if not deleted:
             await interaction.response.send_message(
                 "Il canale è stato eliminato, ma il monitor non risulta più nel database.",
@@ -398,125 +445,192 @@ class CommandsCog(commands.Cog):
             message += " Anche il canale è stato eliminato."
         await interaction.response.send_message(message, ephemeral=True)
 
-    @monitor_remove.autocomplete("channel")
-    async def monitor_remove_channel_autocomplete(
+    @monitor_rimuovi.autocomplete("monitor")
+    async def monitor_rimuovi_autocomplete(
         self,
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
-        return await self._owned_monitor_channel_choices(interaction, current)
+        return await self._owned_monitor_choices(interaction, current)
 
-    @monitor_group.command(
-        name="edit",
-        description="Modifica un monitor selezionandolo per nome",
+    @link_group.command(
+        name="aggiungi",
+        description="Aggiungi una ricerca a uno dei tuoi monitor",
     )
-    @app_commands.describe(
-        channel="Nome del monitor da modificare",
-    )
-    async def monitor_edit(
-        self,
-        interaction: discord.Interaction,
-        channel: str,
-    ):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Questo comando può essere eseguito solo in un server.",
-                ephemeral=True,
-            )
-            return
+    async def link_aggiungi(self, interaction: discord.Interaction):
+        await prompt_for_link_monitor(interaction, self.vinted_client)
 
-        try:
-            channel_id = int(channel)
-        except ValueError:
-            await interaction.response.send_message(
-                "Seleziona un canale tra le opzioni dei tuoi monitor.",
-                ephemeral=True,
-            )
-            return
-
-        monitors = await get_monitors_by_user(interaction.user.id)
-        target = next(
-            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
-            None,
-        )
-        if target is None:
-            await interaction.response.send_message(
-                "Non ho trovato un tuo monitor associato al canale selezionato.",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.send_modal(
-            NewFilterModal(self.vinted_client, monitor=target)
-        )
-
-    @monitor_edit.autocomplete("channel")
-    async def monitor_edit_channel_autocomplete(
+    async def _owned_link_choices(
         self,
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
-        return await self._owned_monitor_channel_choices(interaction, current)
+        links = await get_links_by_user(interaction.user.id)
+        query = current.casefold().strip()
+        choices = []
+        for link in links:
+            label = f"{link['monitor_name']} • {link['name']}"
+            if query and query not in label.casefold():
+                continue
+            choices.append(
+                app_commands.Choice(
+                    name=label[:100],
+                    value=str(link["id"]),
+                )
+            )
+            if len(choices) == 25:
+                break
+        return choices
 
-    @monitor_group.command(
-        name="info",
-        description="Mostra le informazioni di un monitor",
+    @link_group.command(
+        name="rimuovi",
+        description="Rimuovi un link da un monitor",
     )
-    @app_commands.describe(
-        channel="Nome del monitor da consultare",
-    )
-    async def monitor_info(
+    @app_commands.describe(link="Link da rimuovere")
+    async def link_rimuovi(
         self,
         interaction: discord.Interaction,
-        channel: str,
+        link: str,
     ):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Questo comando può essere eseguito solo in un server.",
-                ephemeral=True,
-            )
-            return
-
         try:
-            channel_id = int(channel)
+            link_id = int(link)
         except ValueError:
             await interaction.response.send_message(
-                "Seleziona un monitor tra le opzioni disponibili.",
+                "Seleziona un link tra le opzioni disponibili.",
                 ephemeral=True,
             )
             return
 
-        monitors = await get_monitors_by_user(interaction.user.id)
-        target = next(
-            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
-            None,
-        )
+        target = await get_link_by_id(link_id, interaction.user.id)
         if target is None:
             await interaction.response.send_message(
-                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                "Non ho trovato il link selezionato nel tuo account.",
+                ephemeral=True,
+            )
+            return
+        if not await delete_link(link_id, interaction.user.id):
+            await interaction.response.send_message(
+                "Il link non esiste più o non appartiene al tuo account.",
                 ephemeral=True,
             )
             return
 
         await interaction.response.send_message(
-            embed=build_monitor_channel_embed(target),
+            f"🗑️ Link **{target['name']}** rimosso dal monitor "
+            f"**{target['monitor_name']}**. Il canale del monitor resta attivo.",
             ephemeral=True,
         )
 
-    @monitor_info.autocomplete("channel")
-    async def monitor_info_channel_autocomplete(
+    @link_rimuovi.autocomplete("link")
+    async def link_rimuovi_autocomplete(
         self,
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
-        return await self._owned_monitor_channel_choices(interaction, current)
+        return await self._owned_link_choices(interaction, current)
 
-    @monitor_group.command(
-        name="dm",
-        description="Attiva o disattiva i DM per un monitor",
+    @link_group.command(
+        name="modifica",
+        description="Modifica uno dei tuoi link di ricerca",
     )
     @app_commands.describe(
-        channel="Nome del monitor",
+        link="Link da modificare",
+    )
+    async def link_modifica(
+        self,
+        interaction: discord.Interaction,
+        link: str,
+    ):
+        try:
+            link_id = int(link)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un link tra le opzioni disponibili.",
+                ephemeral=True,
+            )
+            return
+
+        target = await get_link_by_id(link_id, interaction.user.id)
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato il link selezionato nel tuo account.",
+                ephemeral=True,
+            )
+            return
+
+        monitor = await get_monitor_by_id(
+            target["monitor_id"],
+            interaction.user.id,
+        )
+        if monitor is None:
+            await interaction.response.send_message(
+                "Il monitor del link non esiste più.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_modal(
+            NewLinkModal(self.vinted_client, monitor=monitor, link=target)
+        )
+
+    @link_modifica.autocomplete("link")
+    async def link_modifica_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_link_choices(interaction, current)
+
+    @link_group.command(
+        name="informazioni",
+        description="Mostra le informazioni di un link",
+    )
+    @app_commands.describe(
+        link="Link da consultare",
+    )
+    async def link_informazioni(
+        self,
+        interaction: discord.Interaction,
+        link: str,
+    ):
+        try:
+            link_id = int(link)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un link tra le opzioni disponibili.",
+                ephemeral=True,
+            )
+            return
+
+        target = await get_link_by_id(link_id, interaction.user.id)
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato il link selezionato nel tuo account.",
+                ephemeral=True,
+            )
+            return
+
+        from core.monitor_views import build_link_embed
+
+        await interaction.response.send_message(
+            embed=build_link_embed(target),
+            ephemeral=True,
+        )
+
+    @link_informazioni.autocomplete("link")
+    async def link_informazioni_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_link_choices(interaction, current)
+
+    @link_group.command(
+        name="dm",
+        description="Attiva o disattiva i DM per un link",
+    )
+    @app_commands.describe(
+        link="Link da configurare",
         enabled="Invio delle notifiche DM",
     )
     @app_commands.choices(
@@ -525,63 +639,116 @@ class CommandsCog(commands.Cog):
             app_commands.Choice(name="No", value="false"),
         ],
     )
-    async def monitor_dm(
+    async def link_dm(
         self,
         interaction: discord.Interaction,
-        channel: str,
+        link: str,
         enabled: app_commands.Choice[str],
     ):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Questo comando può essere eseguito solo in un server.",
-                ephemeral=True,
-            )
-            return
-
         try:
-            channel_id = int(channel)
+            link_id = int(link)
         except ValueError:
             await interaction.response.send_message(
-                "Seleziona un monitor tra le opzioni disponibili.",
+                "Seleziona un link tra le opzioni disponibili.",
                 ephemeral=True,
             )
             return
 
-        monitors = await get_monitors_by_user(interaction.user.id)
-        target = next(
-            (monitor for monitor in monitors if monitor["channel_id"] == channel_id),
-            None,
-        )
+        target = await get_link_by_id(link_id, interaction.user.id)
         if target is None:
             await interaction.response.send_message(
-                "Non ho trovato un tuo monitor associato al canale selezionato.",
+                "Non ho trovato il link selezionato nel tuo account.",
                 ephemeral=True,
             )
             return
 
         dm_enabled = enabled.value == "true"
-        updated = await set_monitor_dm_enabled(
-            target["id"],
+        updated = await set_link_dm_enabled(
+            link_id,
             interaction.user.id,
             dm_enabled,
         )
         if not updated:
             await interaction.response.send_message(
-                "Il monitor non esiste più o non appartiene al tuo account.",
+                "Il link non esiste più o non appartiene al tuo account.",
                 ephemeral=True,
             )
             return
 
         status = "attivate" if dm_enabled else "disattivate"
         await interaction.response.send_message(
-            f"✅ Notifiche DM {status} per il monitor **{target['name']}**.",
+            f"✅ Notifiche DM {status} per il link **{target['name']}**.",
             ephemeral=True,
         )
 
-    @monitor_dm.autocomplete("channel")
-    async def monitor_dm_channel_autocomplete(
+    @link_dm.autocomplete("link")
+    async def link_dm_autocomplete(
         self,
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
-        return await self._owned_monitor_channel_choices(interaction, current)
+        return await self._owned_link_choices(interaction, current)
+
+    @link_group.command(
+        name="autocop",
+        description="Attiva o disattiva Autocop per un link",
+    )
+    @app_commands.describe(
+        link="Link da configurare",
+        enabled="Attivazione dei tentativi di checkout",
+    )
+    @app_commands.choices(
+        enabled=[
+            app_commands.Choice(name="Sì", value="true"),
+            app_commands.Choice(name="No", value="false"),
+        ],
+    )
+    async def link_autocop(
+        self,
+        interaction: discord.Interaction,
+        link: str,
+        enabled: app_commands.Choice[str],
+    ):
+        try:
+            link_id = int(link)
+        except ValueError:
+            await interaction.response.send_message(
+                "Seleziona un link tra le opzioni disponibili.",
+                ephemeral=True,
+            )
+            return
+
+        target = await get_link_by_id(link_id, interaction.user.id)
+        if target is None:
+            await interaction.response.send_message(
+                "Non ho trovato il link selezionato nel tuo account.",
+                ephemeral=True,
+            )
+            return
+
+        autocop_enabled = enabled.value == "true"
+        updated = await set_link_autocop_enabled(
+            link_id,
+            interaction.user.id,
+            autocop_enabled,
+        )
+        if not updated:
+            await interaction.response.send_message(
+                "Il link non esiste più o non appartiene al tuo account.",
+                ephemeral=True,
+            )
+            return
+
+        status = "attivato" if autocop_enabled else "disattivato"
+        await interaction.response.send_message(
+            f"✅ Autocop {status} per il link **{target['name']}**.",
+            ephemeral=True,
+        )
+
+    @link_autocop.autocomplete("link")
+    async def link_autocop_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._owned_link_choices(interaction, current)

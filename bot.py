@@ -13,6 +13,7 @@ from core.vinted_client import VintedClient
 from core.dashboard_views import VintedAccountView, FiltersPanelView, AutocopLaunchView
 from cogs.commands import CommandsCog
 from cogs.monitor import MonitorCog
+from cogs.help import HelpCog
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,6 +54,8 @@ async def on_ready():
     # Register cogs
     if bot.get_cog("CommandsCog") is None:
         await bot.add_cog(CommandsCog(bot, vinted_client))
+    if bot.get_cog("HelpCog") is None:
+        await bot.add_cog(HelpCog(bot))
 
     try:
         await migrate_monitor_channels(bot)
